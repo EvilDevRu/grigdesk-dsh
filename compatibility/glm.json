@@ -6,6 +6,10 @@
     {
       "mode": "api",
       "compatibility": "bd8d48f49b0b6c3ef41157cdffd9a26785743c36413f7a7870d61b9ef406495c"
+    },
+    {
+      "mode": "coding-plan",
+      "compatibility": "f808028f2adfecff0a844a71364c9f149fe867a162b761912166641d87b23f69"
     }
   ]
 }
