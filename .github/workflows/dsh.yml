@@ -135,13 +135,27 @@ jobs:
         run: |
           mv ".cache/out/$DSH_OUTPUT" ".cache/out/$DSH_ASSET"
           ".cache/out/$DSH_ASSET" --runtime-info --json > ".cache/out/$DSH_ASSET.runtime-info.json"
-      - name: Допуск GLM (информационно)
-        # Код 3 — допуск ещё не получен: нормальный кандидат для prerelease.
-        continue-on-error: true
+      - name: Проверить допуски GLM
+        # RC нужен в том числе для получения допуска. Любой другой отказ останавливает сборку.
+        env:
+          DSH_RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          MODE=$(node -p "require('./contracts/grigdesk-host-contract.json').glm.mode")
-          node scripts/admissionCheck.mts --binary ".cache/out/$DSH_ASSET" \
-            --mode "$MODE" --host-contract contracts/grigdesk-host-contract.json
+          MODES=$(node -e '
+            const { glm } = require("./contracts/grigdesk-host-contract.json");
+            const { admission } = require("./compatibility/glm.json");
+            for (const mode of new Set([glm.mode, ...admission.map(entry => entry.mode)])) console.log(mode);
+          ')
+          while IFS= read -r MODE; do
+            if node scripts/admissionCheck.mts --binary "$GITHUB_WORKSPACE/.cache/out/$DSH_ASSET" \
+              --mode "$MODE" --host-contract "$GITHUB_WORKSPACE/contracts/grigdesk-host-contract.json"; then
+              continue
+            else
+              STATUS=$?
+            fi
+            if [[ "$STATUS" != 3 || "$DSH_RELEASE_TAG" != *-* ]]; then
+              exit "$STATUS"
+            fi
+          done <<< "$MODES"
       - name: Артефакт цели
         uses: actions/upload-artifact@v4
         with:

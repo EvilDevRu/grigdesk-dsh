@@ -71,8 +71,9 @@ GitHub Release публикуется после успешного заверш
    требует нового admit.
 
 3. коммит с glm.json → git tag v1.2.0 && git push --tags
-   → Actions собирает все цели с допуском. Stable-гейт проверяет фактический Linux x64 ELF
-     и metadata каждого настольного бинарника. GitHub Release содержит пять бинарников,
+   → Actions проверяет указанные допуски на каждом настольном бинарнике. На RC допустим код 3
+     (допуск отсутствует); ошибки запуска и проверки останавливают сборку. Stable-гейт также
+     проверяет фактический Linux x64 ELF. GitHub Release содержит пять бинарников,
      manifest.json и контрольные суммы.
 
 4. GrigDesk: установка или обновление из карточки DeepSeek или GLM
@@ -141,7 +142,7 @@ SHA-256, `--runtime-info`, полный `--verify` и контракт GrigDesk,
 npm i -g @grigdesk/dsh
 deepseek            # чат DeepSeek в текущей папке
 glm                 # чат GLM (Z.ai)
-qwen                # чат Qwen
+dsh chat -p qwen    # чат Qwen; qwen доступен, если имя свободно в PATH
 ```
 
 Пакет в npm крошечный: `postinstall` скачивает ELF своей версии из GitHub Release
@@ -185,7 +186,7 @@ GrigDesk находит ту же установку через `current/deepsee
 | GLM Coding Plan | `ZAI_CODING_API_KEY` и `-p glm --glm-mode coding-plan` |
 | Qwen | `QWEN_API_KEY` и `-p qwen --qwen-service model-studio` или `--qwen-service token-plan` |
 
-Ключ не обязан жить в окружении: `deepseek login` (или `glm login`, `qwen login`) спрашивает
+Ключ не обязан жить в окружении: `dsh login` (или `glm login`, `dsh login qwen`) спрашивает
 подключение, читает ключ скрыто, без эха и истории оболочки, и сохраняет его в
 `~/.deepseek/credentials.json` с правами 0600. `deepseek login --status` показывает, откуда
 взялся каждый ключ (последние четыре символа), `deepseek logout qwen` удаляет один ключ,
@@ -193,7 +194,9 @@ GrigDesk находит ту же установку через `current/deepsee
 `.env` папки данных GrigDesk (`DEEPSEEK_API_KEY`, `ZAI_API_KEY`, `ZAI_CODING_API_KEY`,
 `DASHSCOPE_API_KEY` для Qwen). Файл GrigDesk только читается.
 
-Для Qwen доступны Alibaba Model Studio (Сингапур) и QwenCloud Token Plan.
+Для Qwen доступны Alibaba Model Studio (Сингапур) и QwenCloud Token Plan. Если CLI использует
+тот же ключ Qwen, что и GrigDesk, он подхватывает сохранённый там сервис и регион.
+Явные `--qwen-service` и `QWEN_BASE_URL` переопределяют настройку GrigDesk.
 `QWEN_BASE_URL` указывает адрес другого региона или совместимого API. Если сервис
 не отдаёт каталог `/models`, задайте `QWEN_MODELS` со списком через запятую либо `-m`
 с ID одной модели. Ключи читаются из окружения текущего терминала.

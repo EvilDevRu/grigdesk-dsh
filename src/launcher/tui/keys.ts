@@ -27,6 +27,18 @@ const PASTE_END = '\x1b[201~';
  */
 export const ESCAPE_TIMEOUT_MS = 50;
 
+/**
+ * Расширенные протоколы передают код исходной клавиши, а raw mode — управляющий байт.
+ * Для букв нормализуем оба случая в тот же Ctrl, который ждёт обработчик терминала.
+ */
+function controlLetter(code?: string): Key | undefined {
+  const char = Number(code);
+
+  if ((char >= 65 && char <= 90 || char >= 97 && char <= 122) && Number.isInteger(char)) {
+    return { kind: 'ctrl', key: String.fromCharCode(char).toLowerCase() };
+  }
+}
+
 export class KeyDecoder {
   #pending = '';
   #pasting = false;
@@ -154,6 +166,16 @@ export class KeyDecoder {
    */
   #escape(due: boolean): Key | null | undefined {
     const input = this.#pending;
+
+    // Нажатие Ctrl+C прерывает незавершённую escape-последовательность.
+    const interrupt = /^\x1b(?:(?:\[|O)[0-?]*[ -/]*)?\x03/u.exec(input);
+
+    if (interrupt) {
+      this.#pending = input.slice(interrupt[0].length);
+
+      return { kind: 'ctrl', key: 'c' };
+    }
+
     if (input[1] === '\r' || input[1] === '\n') {
       this.#pending = input.slice(2);
       return { kind: 'newline' };
@@ -200,8 +222,12 @@ export class KeyDecoder {
         return { kind: 'home' };
       case 'F':
         return { kind: 'end' };
-      case '~':
-        const code = parameters?.split(';')[0];
+      case '~': {
+        const [code, modifier, letter] = parameters?.split(';') ?? [];
+
+        if (code === '27' && modifier === '5') {
+          return controlLetter(letter);
+        }
 
         if (code === '3') {
           return { kind: 'delete' };
@@ -224,9 +250,17 @@ export class KeyDecoder {
         }
 
         return undefined;
-      case 'u':
+      }
+      case 'u': {
+        const [code, modifier] = parameters?.split(';') ?? [];
+
+        if (modifier && /^5(?::[12])?$/u.test(modifier)) {
+          return controlLetter(code?.split(':')[0]);
+        }
+
         return parameters === '13;3' ? { kind: 'newline' }
           : parameters === '13' ? { kind: 'enter' } : undefined;
+      }
       case 'M':
         return input.startsWith('\x1b[') ? this.#mouse(parameters ?? '') : undefined;
       default:

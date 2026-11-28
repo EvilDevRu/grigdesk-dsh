@@ -33,7 +33,7 @@ export async function launch(provider) {
 
   if (!elf) {
     process.stderr.write('DeepSeek Harness не установлен. Выполните:\n'
-      + `  ${provider ?? 'deepseek'} install\n`);
+      + '  dsh install\n');
 
     return 1;
   }
@@ -78,7 +78,7 @@ export async function install({ log = () => {}, env = process.env, fetchImpl = f
     log(`Добавьте ${directory} в PATH или откройте новый терминал`);
   }
 
-  log(`deepseek ${version}: ${binary}`);
+  log(`DSH ${version}: ${binary}`);
 
   return 0;
 }

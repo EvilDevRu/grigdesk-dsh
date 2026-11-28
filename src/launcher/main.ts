@@ -95,7 +95,7 @@ async function main(): Promise<void> {
           }),
         ];
 
-        await applyCredentials(process.env);
+        options.grigdeskQwenService = await applyCredentials(process.env);
         process.exitCode = await runTerminalChat(options, inherited, info);
       }
     } catch (error) {

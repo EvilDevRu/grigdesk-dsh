@@ -110,6 +110,11 @@ test('декодер собирает стрелки из кусков, разл
     'Esc закрывается следующим байтом: второй Esc — Alt+Esc');
   assert.deepEqual(decoder.push('x'), []);
   assert.deepEqual(decoder.push('\x1b\r\x1b[13;3u'), [{ kind: 'newline' }, { kind: 'newline' }]);
+  assert.deepEqual(decoder.push('\x1b[99;5u\x1b[27;5;99~\x1b[99;5:1u\x1b[99;5:3u'), [
+    { kind: 'ctrl', key: 'c' }, { kind: 'ctrl', key: 'c' }, { kind: 'ctrl', key: 'c' },
+  ]);
+  assert.deepEqual(decoder.push('\x1b[1;'), []);
+  assert.deepEqual(decoder.push('\x03'), [{ kind: 'ctrl', key: 'c' }]);
   assert.deepEqual(decoder.push('\x1b[200~ста\nрая\x1b[201~x'), [{ kind: 'paste', value: 'ста\nрая' },
     { kind: 'text', value: 'x' }]);
   assert.deepEqual(decoder.push('\x1b[<0;10;'), []);

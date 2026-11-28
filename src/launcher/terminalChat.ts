@@ -221,7 +221,8 @@ export async function runTerminalChat(
       }
     }
 
-    if (provider === 'qwen' && !options.qwenService && !process.env.QWEN_BASE_URL) {
+    if (provider === 'qwen'
+      && !options.qwenService && !options.grigdeskQwenService && !process.env.QWEN_BASE_URL) {
       options.qwenService = await pick(view, 'Подключение Qwen', [
         { value: 'model-studio', name: 'Alibaba Model Studio' },
         { value: 'token-plan', name: 'QwenCloud Token Plan' },

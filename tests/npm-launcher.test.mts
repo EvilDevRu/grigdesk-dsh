@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -6,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import {
   dataHome, DEFAULT_DOWNLOAD_BASE, downloadBase, readCurrentElf, recordedDataHome, recordDataHome,
@@ -18,6 +20,7 @@ import {
 } from '../scripts/npmPackage.mts';
 
 const packageDirectory = fileURLToPath(new URL('../npm/', import.meta.url));
+const run = promisify(execFile);
 
 test('стадия npm-пакета получает версию тега, лицензию и только публикуемые файлы', async (t) => {
   const staging = path.join(os.tmpdir(), `dsh-npm-stage-${process.pid}`);
@@ -48,7 +51,7 @@ test('стадия npm-пакета получает версию тега, ли
 
   assert.equal(manifest.version, '0.0.0-dev');
 
-  assert.deepEqual(Object.keys(manifest.bin).sort(), [...COMMANDS].sort());
+  assert.deepEqual(Object.keys(manifest.bin).sort(), COMMANDS.filter((command) => command !== 'qwen').sort());
   assert.equal(manifest.scripts.postinstall, 'node scripts/postinstall.mjs');
   for (const [command, entry] of Object.entries(manifest.bin) as [string, string][]) {
     const mode = (await lstat(path.join(packageDirectory, entry))).mode;
@@ -74,12 +77,14 @@ test('стадия npm-пакета получает версию тега, ли
  * Локальный релиз: manifest.json и ELF по счётчику запросов, чтобы доказать
  * отсутствие повторной загрузки уже установленной версии.
  */
-async function fakeRelease(elf: Buffer, sha256 = createHash('sha256').update(elf).digest('hex')) {
+async function fakeRelease(
+  elf: Buffer, sha256 = createHash('sha256').update(elf).digest('hex'), file = 'dsh-linux-x64',
+) {
   const requests: string[] = [];
   const manifest = {
     format: 1,
     tag: 'v1.2.3',
-    assets: [{ file: 'dsh-linux-x64', sha256, size: elf.length, platform: 'linux', arch: 'x64' }],
+    assets: [{ file, sha256, size: elf.length }],
   };
   const server = createServer((request, response) => {
     requests.push(request.url ?? '');
@@ -87,7 +92,7 @@ async function fakeRelease(elf: Buffer, sha256 = createHash('sha256').update(elf
     if (request.url === '/v1.2.3/manifest.json') {
       response.setHeader('content-type', 'application/json');
       response.end(JSON.stringify(manifest));
-    } else if (request.url === '/v1.2.3/dsh-linux-x64') {
+    } else if (request.url === `/v1.2.3/${file}`) {
       response.end(elf);
     } else {
       response.statusCode = 404;
@@ -219,5 +224,66 @@ test('linkCommands связывает три команды с пакетом и
 
   // Повторный запуск идемпотентен, ссылки не дублируются.
   await linkCommands({ packageDirectory, env, log: () => {} });
-  assert.deepEqual((await readdir(bin)).sort(), ['deepseek', 'glm', 'qwen']);
+  assert.deepEqual((await readdir(bin)).sort(), ['deepseek', 'dsh', 'glm', 'qwen']);
+});
+
+test('глобальная установка npm сохраняет Qwen Code и добавляет dsh, deepseek и glm', async (t) => {
+  const platform = describePlatform();
+
+  if (!platform.supported) {
+    t.skip(platform.reason);
+
+    return;
+  }
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-npm-global-'));
+  const prefix = path.join(root, 'prefix');
+  const globalBin = path.join(prefix, 'bin');
+  const userBin = path.join(root, 'user-bin');
+  const elf = Buffer.from('#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)))\n');
+  const release = await fakeRelease(elf, undefined, platform.asset);
+
+  t.after(async () => {
+    await release.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await mkdir(globalBin, { recursive: true });
+  await writeFile(path.join(globalBin, 'qwen'), '#!/bin/sh\necho qwen-code\n', { mode: 0o755 });
+  const staged = await stageNpmPackage({
+    source: packageDirectory,
+    staging: path.join(root, 'stage'),
+    version: '1.2.3',
+    license: fileURLToPath(new URL('../LICENSE', import.meta.url)),
+  });
+  const env = {
+    ...process.env,
+    PATH: [userBin, globalBin, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+    GRIGDESK_DEEPSEEK_DATA_HOME: path.join(root, 'versions-data'),
+    GRIGDESK_DEEPSEEK_BIN_DIR: userBin,
+    GRIGDESK_DEEPSEEK_DOWNLOAD_BASE: release.base,
+    npm_config_cache: path.join(root, 'npm-cache'),
+  };
+  const { stdout: tarball } = await run('npm', ['pack', '--pack-destination', root], {
+    cwd: staged.directory, env,
+  });
+
+  await run('npm', ['install', '-g', '--prefix', prefix, '--ignore-scripts=false', '--foreground-scripts',
+    path.join(root, tarball.trim())], { env });
+
+  const commands = [
+    { name: 'deepseek', args: ['--runtime-info'], forwarded: ['--runtime-info'] },
+    { name: 'glm', args: [], forwarded: ['chat', '-p', 'glm'] },
+    { name: 'dsh', args: ['chat', '-p', 'qwen'], forwarded: ['chat', '-p', 'qwen'] },
+  ];
+  const globalPath = `${globalBin}${path.delimiter}${env.PATH}`;
+
+  for (const { name, args, forwarded } of commands) {
+    const { stdout } = await run(name, args, { env: { ...env, PATH: globalPath } });
+
+    assert.deepEqual(JSON.parse(stdout), forwarded);
+  }
+
+  assert.equal((await run('qwen', [], { env })).stdout.trim(), 'qwen-code');
+  await assert.rejects(lstat(path.join(userBin, 'qwen')), { code: 'ENOENT' });
 });

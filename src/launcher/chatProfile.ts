@@ -23,6 +23,7 @@ export interface ChatOptions {
   writableRoots?: readonly string[];
   schedule?: boolean;
   qwenService?: 'model-studio' | 'token-plan';
+  grigdeskQwenService?: string;
   noUpdateCheck?: boolean;
 }
 
@@ -135,6 +136,50 @@ function qwenBaseUrl(configured: string): URL {
   return url;
 }
 
+const qwenStudio = 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1';
+const qwenTokenPlan = 'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1';
+const grigdeskQwenUrls = new Map([
+  ['qwencloud-token', qwenTokenPlan],
+  ['qwencloud-intl', 'https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1'],
+  ['qwencloud-cn-beijing', 'https://cn-beijing.maas.qwencloudapi.com/compatible-mode/v1'],
+  ['qwencloud-cn-hongkong', 'https://cn-hongkong.maas.qwencloudapi.com/compatible-mode/v1'],
+  ['qwencloud-eu-central-1', 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1'],
+  ['qwencloud-ap-northeast-1', 'https://ap-northeast-1.maas.qwencloudapi.com/compatible-mode/v1'],
+  ['qwencloud-us-east-1', 'https://us-east-1.maas.qwencloudapi.com/compatible-mode/v1'],
+  ['dashscope-intl', qwenStudio],
+  ['dashscope-china', 'https://dashscope.aliyuncs.com/compatible-mode/v1'],
+  ['dashscope-us', 'https://dashscope-us.aliyuncs.com/compatible-mode/v1'],
+  ['coding-intl', 'https://coding-intl.dashscope.aliyuncs.com/v1'],
+  ['coding-china', 'https://coding.dashscope.aliyuncs.com/v1'],
+  ['openrouter', 'https://openrouter.ai/api/v1'],
+]);
+
+/**
+ * Явный адрес или тариф переопределяет унаследованный маршрут. Неизвестный сервис
+ * GrigDesk выдаёт ошибку до запроса, чтобы его ключ не ушёл другому поставщику.
+ */
+function qwenEndpoint(options: ChatOptions): URL {
+  if (process.env.QWEN_BASE_URL) {
+    return qwenBaseUrl(process.env.QWEN_BASE_URL);
+  }
+
+  if (options.qwenService) {
+    return new URL(options.qwenService === 'token-plan' ? qwenTokenPlan : qwenStudio);
+  }
+
+  if (options.grigdeskQwenService) {
+    const base = grigdeskQwenUrls.get(options.grigdeskQwenService);
+
+    if (!base) {
+      throw new Error('Qwen: неизвестный сервис GrigDesk. Укажите --qwen-service или QWEN_BASE_URL.');
+    }
+
+    return new URL(base);
+  }
+
+  return new URL(qwenStudio);
+}
+
 /**
  * Список из настроек позволяет использовать сервисы без /models. При discovery
  * ключ уходит только на выбранный адрес: редиректы отклоняются.
@@ -161,6 +206,8 @@ async function qwenModels(
     return [model];
   }
 
+  let status: number | undefined;
+
   try {
     const url = new URL(base);
     url.pathname = `${url.pathname.replace(/\/+$/u, '')}/models`;
@@ -169,6 +216,7 @@ async function qwenModels(
       redirect: 'error',
       headers: { Authorization: `Bearer ${key}` },
     });
+    status = response.status;
 
     if (response.ok) {
       const body: unknown = await response.json();
@@ -182,9 +230,15 @@ async function qwenModels(
       if (models.length) {
         return [...new Set(models)].sort();
       }
+    } else {
+      await response.body?.cancel();
     }
   } catch {
     signal.throwIfAborted();
+  }
+
+  if (status === 401 || status === 403) {
+    throw new Error(`Qwen: сервис отклонил API-ключ (HTTP ${status}). Проверьте ключ, тариф и регион.`);
   }
 
   throw new Error('Не получен каталог Qwen. Проверьте доступ или задайте QWEN_MODELS либо --model.');
@@ -357,12 +411,10 @@ export async function createChatProfile(
       credential = process.env.QWEN_API_KEY ?? '';
 
       if (!credential) {
-        throw new Error('Для Qwen задайте QWEN_API_KEY.');
+        throw new Error('Qwen: API-ключ не найден. Выполните `dsh login qwen` или задайте QWEN_API_KEY.');
       }
 
-      const base = qwenBaseUrl(process.env.QWEN_BASE_URL ?? (options.qwenService === 'token-plan'
-        ? 'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1'
-        : 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1'));
+      const base = qwenEndpoint(options);
       const models = await qwenModels(base, credential, options.model, signal);
       env.QWEN_API_KEY = credential;
       id = 'qwen';

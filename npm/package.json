@@ -1,16 +1,16 @@
 {
   "name": "@grigdesk/dsh",
   "version": "0.0.0-dev",
-  "description": "DeepSeek Harness CLI for GrigDesk: deepseek, glm and qwen terminal commands with a pinned runtime",
+  "description": "DeepSeek Harness CLI for DeepSeek, GLM and Qwen in the terminal",
   "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=18.18"
   },
   "bin": {
+    "dsh": "./bin/deepseek.mjs",
     "deepseek": "./bin/deepseek.mjs",
-    "glm": "./bin/glm.mjs",
-    "qwen": "./bin/qwen.mjs"
+    "glm": "./bin/glm.mjs"
   },
   "files": [
     "bin/",

@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/pr
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { Writable } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 
 import {
   applyCredentials, credentialsPath, describeCredentials, grigdeskEnvPath, readCredentials, resolveCredential,
@@ -116,6 +116,16 @@ test('applyCredentials дополняет окружение, не перекр�
   assert.equal(env.GRIGDESK_DEEPSEEK_HOME, box.env.GRIGDESK_DEEPSEEK_HOME);
 });
 
+test('тариф GrigDesk наследуется только вместе с тем же API-ключом Qwen', async (t) => {
+  const key = 'test-grigdesk-qwen-token';
+  const box = await sandbox(t, `DASHSCOPE_API_KEY=${key}\nGRIGDESK_QWEN_SERVICE=qwencloud-token\n`);
+
+  assert.equal(await applyCredentials({ ...box.env }), 'qwencloud-token');
+  assert.equal(await applyCredentials({ ...box.env, DASHSCOPE_API_KEY: key }), 'qwencloud-token');
+  assert.equal(await applyCredentials({ ...box.env, QWEN_API_KEY: 'another-qwen-key' }), undefined);
+  assert.equal(await applyCredentials({ ...box.env, QWEN_BASE_URL: 'https://example.test' }), undefined);
+});
+
 test('deepseek login --status показывает источник и хвост ключа, но не сам ключ', async (t) => {
   const box = await sandbox(t, 'DEEPSEEK_API_KEY=grigdesk-deepseek-abcd\n');
   assert.equal(credentialsPath(box.env), box.file);
@@ -141,4 +151,26 @@ test('describeCredentials не раскрывает значения', async (t)
     ZAI_CODING_API_KEY: null,
     QWEN_API_KEY: null,
   });
+});
+
+test('Ctrl+C выходит из списка входа и ввода ключа и возвращает режим терминала', async (t) => {
+  const box = await sandbox(t);
+  const tty = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false,
+    setRawMode(raw: boolean) {
+      this.isRaw = raw;
+    },
+  });
+  const io = { ...box.io, stdin: tty as unknown as NodeJS.ReadStream };
+
+  for (const args of [[], ['qwen']]) {
+    const pending = runLogin(args, io);
+
+    assert.equal(tty.isRaw, true);
+    tty.write('\x1b[99;5u');
+    assert.equal(await pending, 130);
+    assert.equal(tty.isRaw, false);
+  }
+
+  assert.equal(box.io.text().match(/Отменено\./gu)?.length, 2);
 });

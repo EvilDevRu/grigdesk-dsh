@@ -4,8 +4,10 @@
  * Уже установленная версия с совпавшей суммой не скачивается повторно.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, realpath, rename, rm, symlink, unlink } from 'node:fs/promises';
+import { constants, createWriteStream } from 'node:fs';
+import {
+  access, chmod, lstat, mkdir, open, readFile, readlink, realpath, rename, rm, stat, symlink, unlink,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
@@ -16,7 +18,7 @@ import {
 const MANIFEST_FORMAT = 1;
 const MANIFEST_TIMEOUT_MS = 30000;
 const DOWNLOAD_TIMEOUT_MS = 20 * 60 * 1000;
-export const COMMANDS = Object.freeze(['deepseek', 'glm', 'qwen']);
+export const COMMANDS = Object.freeze(['dsh', 'deepseek', 'glm', 'qwen']);
 
 /**
  * Читает manifest.json релиза и выбирает asset платформы. Только полный SHA-256 и
@@ -149,8 +151,8 @@ export async function switchCurrent(home, tag) {
 }
 
 /**
- * Команды в ~/.local/bin ссылаются на launcher'ы пакета. Чужой файл не трогаем,
- * собственную прежнюю ссылку (пакет переехал) заменяем.
+ * Команды в ~/.local/bin ссылаются на launcher'ы пакета. Короткий qwen создаётся,
+ * только если он свободен в PATH. При совпадении доступна команда dsh chat -p qwen.
  * @param {{ packageDirectory: string, env?: NodeJS.ProcessEnv, log?: (line: string) => void }} options
  */
 export async function linkCommands({ packageDirectory, env = process.env, log = () => {} }) {
@@ -160,13 +162,13 @@ export async function linkCommands({ packageDirectory, env = process.env, log = 
 
   for (const command of COMMANDS) {
     const file = path.join(directory, command);
-    const target = path.join(packageDirectory, 'bin', `${command}.mjs`);
+    const target = path.join(packageDirectory, 'bin', `${command === 'dsh' ? 'deepseek' : command}.mjs`);
     const info = await lstat(file).catch(() => null);
 
     if (info?.isSymbolicLink()) {
-      const current = await readFile(file).catch(() => null);
+      const current = await readlink(file).catch(() => null);
 
-      if (current === target) {
+      if (current && path.resolve(directory, current) === target) {
         continue;
       }
 
@@ -183,11 +185,34 @@ export async function linkCommands({ packageDirectory, env = process.env, log = 
       continue;
     }
 
+    if (command === 'qwen' && await hasOtherCommand(command, target, env.PATH)) {
+      log('Команда qwen уже есть в PATH. Для Qwen в DSH используйте `dsh chat -p qwen`.');
+      continue;
+    }
+
     await symlink(target, file);
     log(`Команда ${command} → ${file}`);
   }
 
   return directory;
+}
+
+/**
+ * Смотрим исполняемые файлы во всём PATH перед созданием необязательного алиаса.
+ * Символическая ссылка на тот же launcher не считается сторонней командой.
+ */
+async function hasOtherCommand(command, target, searchPath = '') {
+  for (const directory of searchPath.split(path.delimiter)) {
+    const candidate = path.resolve(directory, command);
+    const info = await stat(candidate).catch(() => null);
+
+    if (info?.isFile() && await access(candidate, constants.X_OK).then(() => true, () => false)
+      && await realpathOrNull(candidate) !== target) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 async function executable(file) {

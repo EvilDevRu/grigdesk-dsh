@@ -2,6 +2,7 @@ import {
   CREDENTIAL_NAMES, credentialsPath, describeCredentials, readCredentials, writeCredentials,
   type CredentialName,
 } from './credentials.ts';
+import { KeyDecoder, type Key } from './tui/keys.ts';
 
 export interface LoginIo {
   stdin: NodeJS.ReadStream;
@@ -48,6 +49,12 @@ export async function runLogin(args: readonly string[], io: LoginIo): Promise<nu
 
   const requested = args[0];
   const target = requested === undefined ? await choose(io) : findTarget(requested);
+
+  if (target === null) {
+    io.stdout.write('Отменено.\n');
+
+    return 130;
+  }
 
   if (!target) {
     io.stdout.write(`Неизвестное подключение: ${requested}. `
@@ -134,7 +141,11 @@ async function logout(args: readonly string[], io: LoginIo, file: string): Promi
   return 0;
 }
 
-async function choose(io: LoginIo): Promise<Target | undefined> {
+/**
+ * Меню входа различает отмену терминала и неверный номер, чтобы Ctrl+C завершал
+ * процесс так же, как в чате и в поле ввода ключа.
+ */
+async function choose(io: LoginIo): Promise<Target | null | undefined> {
   if (!io.stdin.isTTY) {
     throw new Error('Для deepseek login откройте интерактивный терминал.');
   }
@@ -145,65 +156,54 @@ async function choose(io: LoginIo): Promise<Target | undefined> {
     io.stdout.write(`  ${index + 1}. ${item.title}\n`);
   }
 
-  const answer = (await readRaw('Номер или Enter для отмены › ', io, false))?.trim() ?? '';
+  const answer = await readRaw('Номер или Enter для отмены › ', io, false);
 
-  return /^\d+$/u.test(answer) ? targets[Number(answer) - 1] : undefined;
+  return answer === null || !answer.trim() ? null
+    : /^\d+$/u.test(answer.trim()) ? targets[Number(answer) - 1] : undefined;
 }
 
 /**
  * Строка читается в raw mode: эхо терминала отключено, поэтому секрет не остаётся
- * на экране и в истории оболочки. Escape-последовательности стрелок отбрасываются.
+ * на экране и в истории оболочки. Ctrl+C и Esc декодируются тем же способом, что и в чате.
  */
 function readRaw(prompt: string, io: LoginIo, secret: boolean): Promise<string | null> {
   return new Promise((resolve) => {
     let value = '';
-    let escape = 0;
-
-    io.stdout.write(prompt);
-    io.stdin.setRawMode(true);
-    io.stdin.resume();
+    const decoder = new KeyDecoder();
+    const wasRaw = io.stdin.isRaw ?? false;
 
     const finish = (result: string | null) => {
+      decoder.dispose();
       io.stdin.off('data', onData);
-      io.stdin.setRawMode(false);
+      io.stdin.setRawMode(wasRaw);
       io.stdin.pause();
+      io.stdout.write('\n');
       resolve(result);
     };
-    const onData = (chunk: Buffer) => {
-      for (const char of chunk.toString('utf8')) {
-        if (escape > 0) {
-          escape -= 1;
-
-          continue;
-        }
-
-        if (char === '\u001b') {
-          escape = 2;
-
-          continue;
-        }
-
-        if (char === '\r' || char === '\n' || char === '\u0003') {
-          io.stdout.write('\n');
-          finish(char === '\u0003' ? null : value);
+    const processKeys = (keys: Key[]) => {
+      for (const key of keys) {
+        if (key.kind === 'enter' || key.kind === 'ctrl' && ['c', 'escape'].includes(key.key)) {
+          finish(key.kind === 'enter' ? value : null);
 
           return;
         }
 
-        if (char === '\u007f' || char === '\b') {
+        if (key.kind === 'backspace' && value) {
           value = value.slice(0, -1);
           io.stdout.write('\b \b');
-
-          continue;
-        }
-
-        if (char >= ' ') {
-          value += char;
-          io.stdout.write(secret ? '*' : char);
+        } else if (key.kind === 'text' || key.kind === 'paste') {
+          const text = key.value.replace(/[\x00-\x1f\x7f]/gu, '');
+          value += text;
+          io.stdout.write(secret ? '*'.repeat(text.length) : text);
         }
       }
     };
+    const onData = (chunk: Buffer) => processKeys(decoder.push(chunk.toString('utf8')));
 
+    decoder.onFlush(processKeys);
+    io.stdin.setRawMode(true);
     io.stdin.on('data', onData);
+    io.stdin.resume();
+    io.stdout.write(prompt);
   });
 }

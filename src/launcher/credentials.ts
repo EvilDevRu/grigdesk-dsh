@@ -109,20 +109,42 @@ export async function writeCredentials(file: string, credentials: Credentials): 
 }
 
 /**
+ * Читаем .env как данные. Переопределение пути используется текстовым статусом и тестами,
+ * отсутствующий файл означает, что подключение GrigDesk на этом хосте не задано.
+ */
+async function readGrigdeskEnvironment(sources: CredentialSources): Promise<NodeJS.ProcessEnv> {
+  const file = sources.grigdeskEnv ?? grigdeskEnvPath(sources.env);
+
+  if (!file) {
+    return {};
+  }
+
+  const text = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') {
+      return '';
+    }
+
+    throw error;
+  });
+
+  return parseEnv(text);
+}
+
+function credentialValue(name: CredentialName, env: NodeJS.ProcessEnv): string | undefined {
+  return [name, ...(ALIASES[name] ?? [])].map((candidate) => env[candidate]?.trim()).find(Boolean);
+}
+
+/**
  * Возвращает источник ключа: само значение не логируется, источник — для /status.
  */
 export async function resolveCredential(
   name: CredentialName,
   sources: CredentialSources = {},
 ): Promise<{ value: string; source: 'env' | 'login' | 'grigdesk' } | null> {
-  const env = sources.env ?? process.env;
+  const terminalValue = credentialValue(name, sources.env ?? process.env);
 
-  for (const candidate of [name, ...(ALIASES[name] ?? [])]) {
-    const value = env[candidate]?.trim();
-
-    if (value) {
-      return { value, source: 'env' };
-    }
+  if (terminalValue) {
+    return { value: terminalValue, source: 'env' };
   }
 
   if (sources.file) {
@@ -133,35 +155,16 @@ export async function resolveCredential(
     }
   }
 
-  const grigdesk = sources.grigdeskEnv ?? grigdeskEnvPath(env);
+  const value = credentialValue(name, await readGrigdeskEnvironment(sources));
 
-  if (grigdesk) {
-    const text = await readFile(grigdesk, 'utf8').catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') {
-        return '';
-      }
-
-      throw error;
-    });
-    const parsed = text.trim() ? parseEnv(text) : {};
-
-    for (const candidate of [name, ...(ALIASES[name] ?? [])]) {
-      const value = parsed[candidate]?.trim();
-
-      if (value) {
-        return { value, source: 'grigdesk' };
-      }
-    }
-  }
-
-  return null;
+  return value ? { value, source: 'grigdesk' } : null;
 }
 
 /**
- * Дополняет окружение процесса launcher недостающими ключами. Явные переменные
- * терминала не перекрываются; дальше чат читает их как раньше.
+ * Дополняет окружение ключами. Сервис GrigDesk наследуется только вместе с тем же ключом Qwen,
+ * в том числе если оболочка уже загрузила его в окружение из этого файла.
  */
-export async function applyCredentials(env: NodeJS.ProcessEnv): Promise<void> {
+export async function applyCredentials(env: NodeJS.ProcessEnv): Promise<string | undefined> {
   const sources: CredentialSources = { env, file: credentialsPath(env) };
 
   for (const name of CREDENTIAL_NAMES) {
@@ -169,6 +172,14 @@ export async function applyCredentials(env: NodeJS.ProcessEnv): Promise<void> {
 
     if (resolved) {
       env[name] = resolved.value;
+    }
+  }
+
+  if (env.QWEN_API_KEY && !env.QWEN_BASE_URL) {
+    const stored = await readGrigdeskEnvironment(sources);
+
+    if (env.QWEN_API_KEY === credentialValue('QWEN_API_KEY', stored)) {
+      return stored.GRIGDESK_QWEN_SERVICE?.trim() || 'dashscope-intl';
     }
   }
 }

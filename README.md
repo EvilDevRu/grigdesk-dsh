@@ -46,6 +46,9 @@ npm i -g @grigdesk/dsh
 The installer downloads the standalone binary for your platform and verifies its SHA-256 against `manifest.json`.
 The npm installer supports Linux x64, Linux ARM64, and macOS on Apple Silicon.
 By default, it keeps binaries under `~/.local/share/grigdesk-dsh/` and adds command links to `~/.local/bin`.
+The global npm installation provides `dsh`, `deepseek`, and `glm`. Use `dsh chat -p qwen` to open Qwen.
+The installer adds the short `qwen` alias when that name is free in your `PATH`.
+If npm skipped the install script, run `dsh install` to fetch the binary.
 See the [npm package documentation](npm/README.md) for mirrors and custom install paths.
 
 ### In GrigDesk
@@ -101,10 +104,13 @@ from **Artifacts**. Each bundle contains the `.so` libraries for APK packaging a
 
 ## Terminal chat
 
-On first use, add an API key with `deepseek login` or set the environment variable for your connection.
-Run `deepseek`, `glm`, or `qwen` from your project directory. If you downloaded the binary manually,
-use its path, for example `./dsh-linux-x64 login` to set up the key and `./dsh-linux-x64 chat`
+Add an API key with `dsh login` or set the environment variable for your connection.
+Run `deepseek`, `glm`, or `dsh chat -p qwen` from your project directory. For a manual download,
+use the binary path, for example `./dsh-linux-x64 login` to set up the key and `./dsh-linux-x64 chat`
 to open a chat. Use the arrow keys or left-click to select a connection and access mode.
+When DSH reuses GrigDesk's Qwen API key, it also uses the saved API service and region.
+For Qwen, `dsh login --status` shows where the API key came from. A Qwen Code sign-in belongs to that CLI.
+Press Ctrl+C once to close a startup menu or cancel a running turn.
 Scroll through the conversation with the mouse wheel or `PgUp` and `PgDn`.
 Your prompts are marked by a tinted panel with a left rail. Replies render Markdown tables, quotes,
 and fenced code as distinct blocks. Consecutive tool calls stay together, with each call's status

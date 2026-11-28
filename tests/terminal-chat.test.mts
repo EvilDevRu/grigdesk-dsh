@@ -105,10 +105,12 @@ test('терминальный профиль разделяет ключи и �
   await qwen.cleanup();
   await assert.rejects(readFile(qwen.args[3]!, 'utf8'), { code: 'ENOENT' });
 
+  let status = 200;
   const server = createServer((request, response) => {
     assert.equal(request.url, '/v1/models');
     assert.equal(request.headers.authorization, `Bearer ${values.QWEN_API_KEY}`);
     const data = [{ id: 'qwen3.8-plus' }, { id: 'qwen3-tts-flash' }, { id: 'qwen3-embedding' }];
+    response.statusCode = status;
     response.end(JSON.stringify({ data }));
   });
   t.after(() => {
@@ -126,6 +128,27 @@ test('терминальный профиль разделяет ключи и �
   const listingPatch = await readFile(discovered.args[3]!, 'utf8');
   assert.match(listingPatch, /qwen3\.8-plus/u);
   assert.doesNotMatch(listingPatch, /qwen3-(?:tts|embedding)/u);
+  await discovered.cleanup();
+
+  status = 401;
+  await assert.rejects(createChatProfile(parseChatOptions(['-p', 'qwen']), 'qwen', 'read-only', signal),
+    /сервис отклонил API-ключ \(HTTP 401\)/u);
+
+  delete process.env.QWEN_BASE_URL;
+  const selected = {
+    ...parseChatOptions(['-p', 'qwen', '-m', 'qwen-plus']), grigdeskQwenService: 'qwencloud-token',
+  };
+  const inherited = await createChatProfile(selected, 'qwen', 'read-only', signal);
+  const inheritedPatch = await readFile(inherited.args[3]!, 'utf8');
+  assert.match(inheritedPatch, /https:\/\/token-plan\.maas\.qwencloudapi\.com/u);
+  await inherited.cleanup();
+
+  const explicit = await createChatProfile(
+    { ...selected, qwenService: 'model-studio' }, 'qwen', 'read-only', signal,
+  );
+  const explicitPatch = await readFile(explicit.args[3]!, 'utf8');
+  assert.match(explicitPatch, /https:\/\/dashscope-intl\.aliyuncs\.com/u);
+  await explicit.cleanup();
 });
 
 test('чат читает обновление и отвечает на разрешение во время одного хода', async (t) => {
