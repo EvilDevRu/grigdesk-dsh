@@ -132,7 +132,6 @@ installation, run `npm i -g @grigdesk/dsh@latest`.
 GrigDesk uses the npm version and checks its release manifest for platform, architecture,
 minimum server version, and host contract.
 When a newer compatible release is available, choose **Update to …** in the provider card.
-To restore the previous binary, choose **Roll back to …**.
 
 Stable releases require GLM admission for the bundled runtime. Each release includes
 `manifest.json` and a SHA-256 checksum for each binary.
