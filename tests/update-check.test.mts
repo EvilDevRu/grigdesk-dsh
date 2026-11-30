@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -10,7 +10,8 @@ const current: UpdateTarget = {
   binaryVersion: '1.9.0', packageId: '1'.repeat(64), platform: 'linux', arch: 'x64',
 };
 const nextId = '2'.repeat(64);
-const manifestUrl = 'https://github.com/EvilDevRu/grigdesk-dsh/releases/latest/download/manifest.json';
+const npmLatest = 'https://registry.npmjs.org/%40grigdesk%2Fdsh/latest';
+const manifestUrl = 'https://github.com/EvilDevRu/grigdesk-dsh/releases/download/v1.10.0/manifest.json';
 const notice = {
   version: '1.10.0', href: 'https://github.com/EvilDevRu/grigdesk-dsh/releases/tag/v1.10.0',
 };
@@ -41,24 +42,28 @@ function release(tag = 'v1.10.0', file = 'dsh-linux-x64', packageId = nextId): R
   return Response.json({ format: 1, tag, assets: [{ file, packageId }] });
 }
 
-test('проверка кэширует публичный манифест и работает при недоступной сети', async (t) => {
+function metadata(version = '1.10.0'): Response {
+  return Response.json({ name: '@grigdesk/dsh', version });
+}
+
+test('проверка кэширует версию npm и работает при недоступной сети', async (t) => {
   const cache = await cacheFixture(t);
   const shown: (UpdateNotice | null)[] = [];
   const show = (item: UpdateNotice | null) => shown.push(item);
   const signal = new AbortController().signal;
-  const fetchImpl = t.mock.fn<typeof fetch>(async () => release());
+  const fetchImpl = t.mock.fn<typeof fetch>(async (url) => url === npmLatest ? metadata() : release());
 
   await checkChatUpdate(current, signal, show, fetchImpl);
   assert.deepEqual(shown, [notice]);
-  assert.equal(fetchImpl.mock.calls[0]?.arguments[0], manifestUrl);
+  assert.deepEqual(fetchImpl.mock.calls.map(({ arguments: args }) => args[0]), [npmLatest, manifestUrl]);
   const headers = new Headers(fetchImpl.mock.calls[0]?.arguments[1]?.headers);
   assert.deepEqual([...headers], [['accept', 'application/json']]);
 
   await checkChatUpdate(current, signal, show, fetchImpl);
   assert.deepEqual(shown, [notice, notice]);
-  assert.equal(fetchImpl.mock.callCount(), 1);
+  assert.equal(fetchImpl.mock.callCount(), 2);
 
-  const stored = JSON.parse(await readFile(join(cache, 'updates', 'linux-x64.json'), 'utf8'));
+  const stored = JSON.parse(await readFile(join(cache, 'updates', 'npm-linux-x64.json'), 'utf8'));
   t.mock.method(Date, 'now', () => stored.checkedAt + 21 * 60 * 60 * 1000);
   const offline = t.mock.fn<typeof fetch>(async () => {
     throw new Error('нет сети');
@@ -68,7 +73,9 @@ test('проверка кэширует публичный манифест и �
   assert.equal(offline.mock.callCount(), 1);
   assert.deepEqual(shown, [notice, notice, notice]);
 
-  await checkChatUpdate(current, signal, show, async () => release('v1.8.0'));
+  await checkChatUpdate(current, signal, show, async (url) => (
+    url === npmLatest ? metadata('1.8.0') : release('v1.8.0')
+  ));
   assert.deepEqual(shown.slice(-2), [notice, null], 'отозванная версия исчезает после обновления кэша');
 });
 
@@ -95,9 +102,39 @@ test('обновление сравнивает стабильный тег, ide
 
     const signal = new AbortController().signal;
 
-    await checkChatUpdate(target, signal, (item) => shown.push(item), async () => response);
+    await checkChatUpdate(target, signal, (item) => shown.push(item), async (url) => (
+      url === npmLatest ? metadata() : response
+    ));
     assert.deepEqual(shown, expected, `${target.platform} ${target.binaryVersion}`);
   }
+});
+
+test('версия только на GitHub и старый кэш GitHub не дают уведомление', async (t) => {
+  const cache = await cacheFixture(t);
+  const directory = join(cache, 'updates');
+  const shown: (UpdateNotice | null)[] = [];
+  const signal = new AbortController().signal;
+
+  await mkdir(directory);
+  await writeFile(join(directory, 'linux-x64.json'), JSON.stringify({
+    checkedAt: Date.now(), release: { tag: 'v1.10.0', packageId: nextId },
+  }));
+
+  const unavailable = t.mock.fn<typeof fetch>(async () => new Response(null, { status: 404 }));
+
+  await checkChatUpdate(current, signal, (item) => shown.push(item), unavailable);
+  assert.deepEqual(unavailable.mock.calls.map(({ arguments: args }) => args[0]), [npmLatest]);
+  assert.equal(shown.length, 0);
+
+  const fetchImpl = t.mock.fn<typeof fetch>(async (url) => (
+    url === npmLatest ? metadata('1.9.0') : release('v1.9.0')
+  ));
+
+  await checkChatUpdate(current, signal, (item) => shown.push(item), fetchImpl);
+  assert.deepEqual(fetchImpl.mock.calls.map(({ arguments: args }) => args[0]), [
+    npmLatest, 'https://github.com/EvilDevRu/grigdesk-dsh/releases/download/v1.9.0/manifest.json',
+  ]);
+  assert.deepEqual(shown, [null]);
 });
 
 test('закрытие чата отменяет запрос и предотвращает позднее уведомление', async (t) => {

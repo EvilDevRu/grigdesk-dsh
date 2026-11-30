@@ -124,11 +124,13 @@ and `/effort` to set reasoning effort when the model supports it. [Chat setup (R
 
 ## Updates and compatibility
 
-The terminal chat checks for stable releases in the background. The header shows a link when a newer
-release has a binary for your platform. Checks use a 20-hour cache. Use `deepseek chat --no-update-check`
-to skip the check for a session. To upgrade an npm installation, run `npm i -g @grigdesk/dsh@latest`.
+The terminal chat checks `@grigdesk/dsh@latest` in npm in the background. The header links to the
+matching GitHub release when it is newer and has a binary for your platform. Checks use a 20-hour
+cache. Use `deepseek chat --no-update-check` to skip a check for a session. To upgrade an npm
+installation, run `npm i -g @grigdesk/dsh@latest`.
 
-GrigDesk checks the release manifest for its platform, architecture, minimum server version, and host contract.
+GrigDesk uses the npm version and checks its release manifest for platform, architecture,
+minimum server version, and host contract.
 When a newer compatible release is available, choose **Update to …** in the provider card.
 To restore the previous binary, choose **Roll back to …**.
 

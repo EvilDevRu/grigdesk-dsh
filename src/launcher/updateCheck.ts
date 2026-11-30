@@ -30,6 +30,8 @@ interface CachedCheck {
 }
 
 const releases = 'https://github.com/EvilDevRu/grigdesk-dsh/releases';
+const npmPackage = '@grigdesk/dsh';
+const npmLatest = `https://registry.npmjs.org/${encodeURIComponent(npmPackage)}/latest`;
 const checkInterval = 20 * 60 * 60 * 1000;
 const coreVersion = String.raw`(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)`;
 const preRelease = String.raw`[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*`;
@@ -107,16 +109,31 @@ async function writeCheck(file: string, value: CachedCheck): Promise<void> {
 }
 
 /**
- * Запрашивает публичное описание стабильного выпуска и выбирает файл цели.
- * Манифест для другой платформы не считается обновлением этого терминала.
+ * Версию для npm-установки определяет dist-tag latest. Манифест именно этого
+ * выпуска подтверждает, что для платформы терминала есть подходящий файл.
  */
 async function fetchRelease(
   assetName: string, signal: AbortSignal, fetchImpl: typeof fetch,
 ): Promise<Release | null> {
-  const response = await fetchImpl(`${releases}/latest/download/manifest.json`, {
+  const request = () => ({
     headers: { Accept: 'application/json' },
     signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
   });
+  const metadata = await fetchImpl(npmLatest, request());
+
+  if (!metadata.ok) {
+    await metadata.body?.cancel();
+    throw new Error('Реестр npm не вернул актуальную версию DSH');
+  }
+
+  const { name, version } = record(await metadata.json());
+  const expectedTag = typeof version === 'string' ? `v${version}` : '';
+
+  if (name !== npmPackage || !stableTag.test(expectedTag)) {
+    throw new Error('Некорректная версия DSH в npm');
+  }
+
+  const response = await fetchImpl(`${releases}/download/${expectedTag}/manifest.json`, request());
 
   if (!response.ok) {
     await response.body?.cancel();
@@ -125,7 +142,7 @@ async function fetchRelease(
 
   const { format, tag, assets } = record(await response.json());
 
-  if (format !== 1 || typeof tag !== 'string' || !stableTag.test(tag) || !Array.isArray(assets)) {
+  if (format !== 1 || tag !== expectedTag || !Array.isArray(assets)) {
     throw new Error('Некорректный манифест стабильного выпуска');
   }
 
@@ -150,7 +167,7 @@ export async function checkChatUpdate(
 
   try {
     const target = seaHostTarget(current.platform, current.arch);
-    const file = path.join(dshCacheHome(), 'updates', target + '.json');
+    const file = path.join(dshCacheHome(), 'updates', `npm-${target}.json`);
     const cached = await readCheck(file);
 
     signal.throwIfAborted();

@@ -621,7 +621,11 @@ test('runTerminalChat: инструмент, разрешение и восст�
   const updateResponse = new Promise<Response>((resolve) => {
     finishUpdate = resolve;
   });
-  t.mock.method(globalThis, 'fetch', () => updateResponse);
+  t.mock.method(globalThis, 'fetch', async (url: string) => (
+    url.startsWith('https://registry.npmjs.org/') ? updateResponse : Response.json({
+      format: 1, tag: 'v1.1.0', assets: [{ file: 'dsh-linux-x64', packageId: '2'.repeat(64) }],
+    })
+  ));
   let output = '';
 
   stdout.columns = 120;
@@ -703,9 +707,7 @@ test('runTerminalChat: инструмент, разрешение и восст�
     stdin.write('Тестовая задача\r');
     await waitFor(/Разрешить один раз/u);
     assert.doesNotMatch(clean(output), /Доступна версия/u);
-    finishUpdate(Response.json({
-      format: 1, tag: 'v1.1.0', assets: [{ file: 'dsh-linux-x64', packageId: '2'.repeat(64) }],
-    }));
+    finishUpdate(Response.json({ name: '@grigdesk/dsh', version: '1.1.0' }));
     await waitFor(/Доступна версия 1\.1\.0/u);
     assert.match(clean(output), /"command": "echo \*\*буквально\*\*"/u);
     assert.match(clean(output), /⚠ Требуется разрешение/u);

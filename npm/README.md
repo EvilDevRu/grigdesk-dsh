@@ -25,7 +25,7 @@ SHA-256 against `manifest.json`, and keeps every version side by side:
 Supported platforms: Linux x64, Linux ARM64, macOS on Apple Silicon.
 With an existing `qwen` command such as Qwen Code, use `dsh chat -p qwen` to choose DSH explicitly.
 
-The chat checks for stable releases in the background and links to available updates in the header.
+The chat checks npm's `latest` version in the background and links to the matching release in the header.
 Use `npm i -g @grigdesk/dsh@latest` to upgrade, or `deepseek chat --no-update-check` to skip the check.
 
 ## API keys
