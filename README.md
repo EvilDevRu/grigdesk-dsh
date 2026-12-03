@@ -151,6 +151,11 @@ occurrence through its private Harness connection. The terminal flag
 `deepseek chat -p glm --mode workspace-write --schedule` uses the native timer
 in the open terminal session.
 
+For Qwen reviews in GrigDesk chats, the ELF advertises `qwenWorkflow`. Foreground `workflow`
+is allowed automatically in auto and read-only modes and requires approval in default mode.
+Its live children get read-only workspace tools.
+The parent turn owns their execution and cancellation.
+
 ## Documentation
 
 Run `bin/grigdesk-dsh-ctl` without arguments to open the maintenance menu. Hover over an item

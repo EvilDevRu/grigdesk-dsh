@@ -10,6 +10,8 @@ for (const scenario of [
   'readonly-web-search', 'readonly-web-fetch',
   'readonly-read', 'readonly-write', 'child', 'frozen-args',
   'swapped-agent', 'swapped-args', 'swapped-definition',
+  'qwen-child-read-ok', 'qwen-child-outside', 'qwen-child-nonreview',
+  'qwen-delegation-deny', 'qwen-workflow-fg-allow', 'qwen-workflow-bg-deny',
 ]) {
   test(`native registry: ${scenario} сохраняет решение до эффекта`, { timeout: 900_000 }, async () => {
     assert.equal(await runToolPermissionRegistry(scenario), 'registry-ok\n');

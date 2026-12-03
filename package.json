@@ -2,7 +2,7 @@
   "name": "grigdesk-dsh",
   "private": true,
   "type": "module",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Автономная поставка DeepSeek Harness для GrigDesk: сборка ELF, проверка, допуск GLM и установка",
   "license": "MIT",
   "engines": {

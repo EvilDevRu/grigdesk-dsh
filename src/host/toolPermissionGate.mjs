@@ -7,6 +7,12 @@ import { toolPermissionPathFacts } from './toolPermissionPaths.mjs';
 export const name = 'grigdesk-tool-permissions';
 export const inject = ['tools', 'approval', 'sandboxPolicy', 'permissionPresets', 'agents'];
 
+const REVIEW_TOOLS = new Set(['read', 'grep', 'glob', 'read_image']);
+const DELEGATION_TOOLS = new Set([
+  'subagent', 'subagent_fork', 'list_subagent_models', 'list_agents', 'wait_agent',
+  'send_message', 'interrupt_agent',
+]);
+
 /**
  * Host policy читается один раз до boot и не расширяется значениями модели или settings.
  * Неизвестный формат и неполная action-матрица запрещают рабочий запуск.
@@ -34,11 +40,47 @@ export function validateToolPermissionPolicy(value) {
     workActions[tool] = Object.freeze({ ...actions });
   }
 
+  const reviewRoots = value.qwenWorkflow?.additionalRoots;
+
+  if (value.qwenWorkflow !== undefined && (!Array.isArray(reviewRoots)
+    || reviewRoots.some((root) => typeof root !== 'string' || !path.isAbsolute(root)))) {
+    throw new Error('Некорректный список рабочих папок критиков Qwen');
+  }
+
+  const qwenWorkflow = reviewRoots && Object.freeze({
+    additionalRoots: Object.freeze(reviewRoots.map((root) => realpathSync.native(root))),
+  });
+
   return Object.freeze({
     ...value,
     workspaceRoot,
+    qwenWorkflow,
     workActions: Object.freeze(workActions),
   });
+}
+
+/**
+ * Чтение по умолчанию начинается в рабочей папке диалога.
+ * Служебные mounts Harness и пути через ссылки не входят в область критика.
+ */
+function reviewPathFacts(policy, name, args) {
+  const target = ['read', 'read_image'].includes(name) ? args.file_path : args.path ?? policy.workspaceRoot;
+
+  if (typeof target !== 'string' || !target) {
+    return undefined;
+  }
+
+  const absolute = path.isAbsolute(target) ? target : `${policy.workspaceRoot}${path.sep}${target}`;
+
+  for (const root of [policy.workspaceRoot, ...policy.qwenWorkflow.additionalRoots]) {
+    const facts = toolPermissionPathFacts(root, absolute);
+
+    if (facts.inside && !facts.sensitive && !facts.uncertain) {
+      return { root, absolute, fingerprint: facts.fingerprint };
+    }
+  }
+
+  return undefined;
 }
 
 /**
@@ -61,12 +103,28 @@ export function apply(ctx, input) {
    * Эта синхронная установка происходит до systemPrompt.assemble, а pre-step остаётся veto.
    */
   function initialize(agent) {
-    if (agents.get(agent.id) !== agent || agent.session.header.origin === 'subagent') {
+    if (agents.get(agent.id) !== agent) {
+      return;
+    }
+
+    const header = agent.session.header;
+    const child = header.origin === 'subagent';
+    const parent = child && policy.qwenWorkflow ? agents.get(header.parentSession) : undefined;
+
+    if (child && (!parent || parent.session.header.origin === 'subagent' || denial(parent))) {
       return;
     }
 
     try {
-      presets.set(agent.session, standingMode);
+      presets.set(agent.session, child ? 'qwen-review' : standingMode);
+
+      if (child) {
+        const allow = tools.schemas(agent)
+          .map((schema) => schema.name)
+          .filter((name) => REVIEW_TOOLS.has(name));
+
+        agent.ctx.tools.restrict({ allow });
+      }
 
       const definitions = new Map(tools.schemas(agent).map((schema) => {
         const definition = tools.get(schema.name, agent);
@@ -74,7 +132,7 @@ export function apply(ctx, input) {
         return [schema.name, { definition, execute: definition?.execute }];
       }));
 
-      roots.set(agent, { definitions });
+      roots.set(agent, { definitions, parent });
     } catch (error) {
       roots.set(agent, { error });
     }
@@ -87,16 +145,21 @@ export function apply(ctx, input) {
   function denial(agent) {
     const state = agent && roots.get(agent);
 
-    if (!state || state.error || agents.get(agent.id) !== agent
-      || agent.session.header.origin === 'subagent') {
+    if (!state || state.error || agents.get(agent.id) !== agent) {
       return 'Политика разрешений не установлена для этого агента';
+    }
+
+    const child = agent.session.header.origin === 'subagent';
+
+    if (child && (!state.parent || denial(state.parent))) {
+      return 'Родительская сессия критика больше недоступна';
     }
 
     const actual = sandbox.resolve({ session: agent.session });
     const approvalPolicy = approval.overrideOf(agent.session) ?? approval.config.policy ?? 'ask';
 
-    if (actual.mode !== standingMode || actual.workspaceRoot !== policy.workspaceRoot
-      || approvalPolicy !== 'ask') {
+    if (actual.mode !== (child ? 'read-only' : standingMode) || actual.workspaceRoot !== policy.workspaceRoot
+      || approvalPolicy !== (child ? 'never' : 'ask')) {
       return 'Права native сессии не совпадают с выбранным режимом';
     }
 
@@ -134,7 +197,23 @@ export function apply(ctx, input) {
 
     const definition = tools.get(exec.name, exec.agent);
     const registered = roots.get(exec.agent).definitions.get(exec.name);
-    const trusted = registered?.definition === definition && registered?.execute === definition?.execute;
+    const trusted = definition !== undefined
+      && registered?.definition === definition && registered.execute === definition.execute;
+    const child = exec.agent.session.header.origin === 'subagent';
+    const workflow = policy.qwenWorkflow && exec.name === 'workflow';
+
+    if ((child && (!trusted || !REVIEW_TOOLS.has(exec.name)))
+      || (policy.qwenWorkflow && DELEGATION_TOOLS.has(exec.name))
+      || (workflow && (!trusted || exec.arguments.run_in_background === true))) {
+      return { kind: 'deny', reason: 'Действие недоступно в режиме независимого ревью Qwen' };
+    }
+
+    const reviewPath = child ? reviewPathFacts(policy, exec.name, exec.arguments) : undefined;
+
+    if (child && !reviewPath) {
+      return { kind: 'deny', reason: 'Путь находится за пределами доступа критика Qwen' };
+    }
+
     const pathFacts = ['write', 'edit'].includes(exec.name)
       ? toolPermissionPathFacts(policy.workspaceRoot, exec.arguments.file_path) : undefined;
     const snapshot = Object.freeze({
@@ -148,6 +227,7 @@ export function apply(ctx, input) {
       parent: exec.parent,
       args: exec.arguments,
       pathFacts,
+      reviewPath,
     });
     const downstream = await next();
 
@@ -159,7 +239,7 @@ export function apply(ctx, input) {
       return { kind: 'deny', reason: 'Вызов изменился во время проверки разрешений' };
     }
 
-    const decision = decideToolPermission({
+    const decision = workflow && policy.mode !== 'default' ? { kind: 'allow' } : decideToolPermission({
       mode: policy.mode,
       name: exec.name,
       args: exec.arguments,
@@ -208,6 +288,11 @@ export function apply(ctx, input) {
     if (grant.pathFacts && grant.pathFacts.fingerprint
       !== toolPermissionPathFacts(policy.workspaceRoot, exec.arguments.file_path).fingerprint) {
       return 'Путь изменился во время ожидания разрешения; повторите действие';
+    }
+
+    if (grant.reviewPath && grant.reviewPath.fingerprint
+      !== toolPermissionPathFacts(grant.reviewPath.root, grant.reviewPath.absolute).fingerprint) {
+      return 'Путь изменился во время проверки чтения критиком Qwen';
     }
 
     return undefined;

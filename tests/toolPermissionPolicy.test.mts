@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { validateToolPermissionPolicy } from '../src/host/toolPermissionGate.mjs';
 import { decideToolPermission } from '../src/host/toolPermissionPolicy.mjs';
 
 const ordinaryPath = {
@@ -8,6 +9,25 @@ const ordinaryPath = {
   sensitive: false,
   uncertain: false,
 };
+
+test('политика Qwen сохраняет корни при повторной native проверке', () => {
+  const cwd = process.cwd();
+  const policy = validateToolPermissionPolicy({
+    format: 1,
+    consumer: 'deepseek-chat',
+    revision: 'grigdesk-tool-permissions-v1',
+    mode: 'read-only',
+    workspaceRoot: cwd,
+    workActions: {},
+    qwenWorkflow: { additionalRoots: [cwd] },
+  });
+
+  assert.deepEqual(validateToolPermissionPolicy(policy), policy);
+  assert.throws(() => validateToolPermissionPolicy({
+    ...policy,
+    qwenWorkflow: { additionalRoots: ['relative'] },
+  }), /Некорректный список рабочих папок критиков Qwen/u);
+});
 
 /**
  * Фикстура передаёт готовые проверенные факты, независимо от алгоритма резолвера.

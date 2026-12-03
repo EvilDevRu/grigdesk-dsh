@@ -81,6 +81,7 @@ type BaseRuntimeInfo = ReturnType<typeof decodeInfo>;
 export type DeepSeekRuntimeInfo = Omit<BaseRuntimeInfo, 'capabilities'> & {
   capabilities: BaseRuntimeInfo['capabilities'] & {
     toolPermissions?: boolean;
+    qwenWorkflow?: boolean;
     glmNativeGate?: boolean;
     glmManagedSchedule?: boolean;
   };
@@ -151,6 +152,12 @@ export function decodeDeepSeekRuntimeInfo(value: unknown): DeepSeekRuntimeInfo {
   if (Object.hasOwn(sourceCapabilities, 'toolPermissions')) {
     result.capabilities.toolPermissions = boolean(
       sourceCapabilities.toolPermissions, 'runtime-info.capabilities.toolPermissions',
+    );
+  }
+
+  if (Object.hasOwn(sourceCapabilities, 'qwenWorkflow')) {
+    result.capabilities.qwenWorkflow = boolean(
+      sourceCapabilities.qwenWorkflow, 'runtime-info.capabilities.qwenWorkflow',
     );
   }
 

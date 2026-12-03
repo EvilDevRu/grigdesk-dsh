@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import * as gate from './toolPermissionGate.mjs';
@@ -7,6 +9,7 @@ import * as gate from './toolPermissionGate.mjs';
 const requireRuntime = createRequire(`${process.argv[2]}/package.json`);
 const load = (name) => import(pathToFileURL(requireRuntime.resolve(name)).href);
 const { Context } = await load('@deepseek-ai/cordis');
+const { createScope } = await load('@deepseek-ai/dsh-scope');
 const { default: SystemPrompt } = await load('@deepseek-ai/dsh-system-prompt');
 const { default: ToolRuntime } = await load('@deepseek-ai/dsh-tools');
 const { default: Approval } = await load('@deepseek-ai/dsh-user-approval');
@@ -23,34 +26,77 @@ ctx.provide('sessionProjections', {
 });
 await ctx.plugin(Approval, { policy: 'ask' });
 
-const root = process.cwd();
 const scenario = process.argv[3];
+const qwen = scenario.startsWith('qwen-');
 const mode = scenario.startsWith('readonly') ? 'read-only'
-  : scenario.startsWith('automatic') ? 'auto' : 'default';
-let sandboxMode = 'workspace-write';
-const events = [{ type: 'turn/start', data: {} }];
-const session = {
-  id: 'registry-root',
-  events,
-  header: { cwd: root },
-  get seq() {
-    return events.length;
-  },
-  eventAt: (index) => events[index],
-  append: (type, data) => events.push({ type, data }),
-};
+  : qwen || scenario.startsWith('automatic') ? 'auto' : 'default';
+const scratch = process.cwd();
+const root = qwen ? path.join(scratch, 'workspace') : scratch;
+const additionalRoot = path.join(scratch, 'additional');
+const insideFile = path.join(root, 'review.txt');
+const additionalFile = path.join(additionalRoot, 'review.txt');
+const outsideFile = path.join(scratch, 'outside.txt');
+
+if (qwen) {
+  await mkdir(root);
+  await mkdir(additionalRoot);
+  await writeFile(insideFile, 'workspace');
+  await writeFile(additionalFile, 'additional');
+  await writeFile(outsideFile, 'outside');
+}
+
+/**
+ * У каждой сессии свой журнал и курсор событий.
+ * Делегированный approval override читается из журнала ребёнка.
+ */
+function createSession(id, header = {}) {
+  const events = [{ type: 'turn/start', data: {} }];
+
+  return {
+    id,
+    events,
+    header: {
+      id,
+      cwd: root,
+      ...header,
+    },
+    get seq() {
+      return events.length;
+    },
+    eventAt: (index) => events[index],
+    append: (type, data) => events.push({ type, data }),
+  };
+}
+
+const session = createSession('registry-root');
 const agent = { id: session.id, session };
-const otherAgent = { id: 'other-root', session: { ...session, id: 'other-root' } };
-const child = { id: 'child', session: { ...session, header: { cwd: root, origin: 'subagent' } } };
+const otherAgent = { id: 'other-root', session: createSession('other-root') };
+const childSession = createSession('child', { origin: 'subagent', parentSession: session.id });
+const child = { id: childSession.id, session: childSession };
+
+await ctx.plugin({
+  inject: ['tools'],
+  apply(scopeOwner) {
+    child.ctx = createScope(scopeOwner, child).ctx;
+  },
+});
+childSession.append('approval/policy', { policy: 'never', source: 'delegation' });
+
 const liveAgents = scenario === 'swapped-agent' ? [agent, otherAgent] : [agent, child];
+const presets = new Map();
 
 ctx.provide('agents', {
   get: (id) => liveAgents.find((candidate) => candidate.id === id),
 });
-ctx.provide('sandboxPolicy', { resolve: () => ({ mode: sandboxMode, workspaceRoot: root }) });
+ctx.provide('sandboxPolicy', {
+  resolve: ({ session }) => ({
+    mode: presets.get(session) === 'qwen-review' ? 'read-only' : presets.get(session) ?? 'workspace-write',
+    workspaceRoot: root,
+  }),
+});
 ctx.provide('permissionPresets', {
-  set(_session, selected) {
-    sandboxMode = selected;
+  set(session, selected) {
+    presets.set(session, selected);
   },
 });
 
@@ -83,6 +129,10 @@ if (scenario !== 'unavailable') {
       throw new Error('synthetic answerer failure');
     }
 
+    if (qwen) {
+      return 'allowed-once';
+    }
+
     return new Promise((resolve) => {
       answer = resolve;
       answers.set(request.callId, resolve);
@@ -107,17 +157,55 @@ const toolName = scenario.startsWith('automatic-bash') || scenario.startsWith('a
     : scenario.endsWith('web-search') ? 'web_search'
       : scenario.endsWith('web-fetch') ? 'web_fetch' : 'write';
 
-ctx.tools.register({
-  name: toolName,
-  description: 'synthetic',
-  parameters: { type: 'object', properties: {} },
-  output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-  async execute() {
-    effects += 1;
+const reviewTools = ['read', 'grep', 'glob', 'read_image'];
+const workTool = 'mcp__grigdesk-work__probe';
+const qwenCalls = {
+  'qwen-child-read-ok': [
+    ['read', { file_path: insideFile }],
+    ['read', { file_path: additionalFile }],
+  ],
+  'qwen-child-outside': [['read', { file_path: outsideFile }]],
+  'qwen-child-nonreview': [
+    ['bash', { command: 'pwd', description: 'Проверка запрета shell для критика' }],
+    ['write', { file_path: insideFile, content: 'probe' }],
+    [workTool, { action: 'read' }],
+  ],
+  'qwen-delegation-deny': [['subagent', {}]],
+  'qwen-workflow-fg-allow': [['workflow', {}]],
+  'qwen-workflow-bg-deny': [['workflow', { run_in_background: true }]],
+}[scenario];
 
-    return 'effect';
-  },
-});
+/**
+ * Эффект фиксирует достижение тела инструмента через настоящий native registry.
+ * Чтение Qwen дополнительно открывает файл, созданный в каталоге пробы.
+ */
+function registerTool(tools, name) {
+  tools.register({
+    name,
+    description: 'synthetic',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute(args) {
+      effects += 1;
+
+      return qwen && name === 'read' ? readFile(args.file_path, 'utf8') : 'effect';
+    },
+  });
+}
+
+const globalTools = qwen ? [...reviewTools, 'subagent', 'workflow'] : [toolName];
+
+for (const name of globalTools) {
+  registerTool(ctx.tools, name);
+}
+
+if (scenario === 'qwen-child-nonreview') {
+  // Native restrict скрывает наследуемые инструменты. Свои регистрации критика
+  // остаются видимыми, чтобы запрет для них пришлось применить самому гейту.
+  for (const [name] of qwenCalls) {
+    registerTool(child.ctx.tools, name);
+  }
+}
 
 await ctx.plugin(gate, {
   format: 1,
@@ -125,9 +213,16 @@ await ctx.plugin(gate, {
   mode,
   workspaceRoot: root,
   revision: 'grigdesk-tool-permissions-v1',
-  workActions: {},
+  workActions: scenario === 'qwen-child-nonreview' ? { [workTool]: { read: 'read' } } : {},
+  ...(qwen && { qwenWorkflow: { additionalRoots: [additionalRoot] } }),
 });
 ctx.emit('agent/created', { agent, source: 'new' });
+
+const childScenario = scenario === 'child' || scenario.startsWith('qwen-child-');
+
+if (childScenario) {
+  ctx.emit('agent/created', { agent: child, source: 'new' });
+}
 
 if (scenario === 'swapped-agent') {
   ctx.emit('agent/created', { agent: otherAgent, source: 'new' });
@@ -161,15 +256,44 @@ async function executeOne({ name, callId, arguments: input, signal, agent }) {
   return result.results[0].result;
 }
 
-const pending = executeOne({
+const pending = qwen ? undefined : executeOne({
   name: toolName,
   callId: 'write-call',
   arguments: argumentsForCall,
   signal: controller.signal,
-  agent: scenario === 'child' ? child : agent,
+  agent: childScenario ? child : agent,
 });
 
-if (scenario === 'parallel') {
+if (qwen) {
+  const allowed = ['qwen-child-read-ok', 'qwen-workflow-fg-allow'].includes(scenario);
+  const denial = scenario === 'qwen-child-outside' ? /за пределами доступа критика Qwen/u
+    : /недоступно в режиме независимого ревью Qwen/u;
+
+  for (const [index, [name, input]] of qwenCalls.entries()) {
+    const result = await executeOne({
+      name,
+      callId: `qwen-call-${index}`,
+      arguments: input,
+      signal: controller.signal,
+      agent: childScenario ? child : agent,
+    });
+
+    const content = JSON.stringify(result.content);
+
+    assert.equal(result.isError, !allowed, `${name}: ${content}`);
+
+    if (!allowed) {
+      assert.match(content, denial, name);
+    }
+  }
+
+  assert.equal(effects, allowed ? qwenCalls.length : 0);
+  assert.equal(questions, 0);
+
+  if (scenario === 'qwen-child-read-ok') {
+    assert.deepEqual(ctx.tools.schemas(child).map(({ name }) => name).sort(), reviewTools.toSorted());
+  }
+} else if (scenario === 'parallel') {
   let secondFinished = false;
   const second = executeOne({
     name: 'write',

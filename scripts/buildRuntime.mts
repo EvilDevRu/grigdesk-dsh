@@ -782,6 +782,7 @@ export async function buildDeepSeekRuntime(options: {
         settingsWeb: true,
         settingsAcp: true,
         toolPermissions: true,
+        qwenWorkflow: true,
         glmNativeGate: true,
         glmManagedSchedule: true,
       },

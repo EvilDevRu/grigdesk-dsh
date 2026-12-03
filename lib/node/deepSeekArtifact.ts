@@ -34,6 +34,7 @@ export interface DeepSeekArtifactContract {
     settingsWeb: boolean;
     settingsAcp: boolean;
     toolPermissions?: boolean;
+    qwenWorkflow?: boolean;
     glmNativeGate?: boolean;
     glmManagedSchedule?: boolean;
   };
