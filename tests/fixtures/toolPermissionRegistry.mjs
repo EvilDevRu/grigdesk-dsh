@@ -152,10 +152,27 @@ if (scenario === 'automatic-hook-ask') {
   ctx.on('tools/pre-execute', async () => ({ kind: 'ask', reason: 'synthetic hook question' }));
 }
 
-const toolName = scenario.startsWith('automatic-bash') || scenario.startsWith('automatic-hook')
-  ? 'bash' : scenario === 'readonly-read' ? 'read'
+/**
+ * Суффикс сценария выбирает инструмент для проверки одного класса эффекта:
+ * внутренние действия, запись вне корня, защищённый путь и делегирование.
+ */
+const scenarioTool = {
+  'automatic-present': 'present',
+  'default-present': 'present',
+  'readonly-present': 'present',
+  'automatic-list-agents': 'list_agents',
+  'automatic-read-mcp-resource': 'read_mcp_resource',
+  'default-read-mcp-resource': 'read_mcp_resource',
+  'readonly-read-mcp-resource': 'read_mcp_resource',
+  'automatic-outside': 'write',
+  'automatic-protected': 'write',
+  'automatic-delegation': 'send_message',
+}[scenario];
+const hookScenario = scenario.startsWith('automatic-bash') || scenario.startsWith('automatic-hook');
+const toolName = scenarioTool ?? (hookScenario ? 'bash'
+  : scenario === 'readonly-read' ? 'read'
     : scenario.endsWith('web-search') ? 'web_search'
-      : scenario.endsWith('web-fetch') ? 'web_fetch' : 'write';
+      : scenario.endsWith('web-fetch') ? 'web_fetch' : 'write');
 
 const reviewTools = ['read', 'grep', 'glob', 'read_image'];
 const workTool = 'mcp__grigdesk-work__probe';
@@ -193,7 +210,8 @@ function registerTool(tools, name) {
   });
 }
 
-const globalTools = qwen ? [...reviewTools, 'subagent', 'workflow'] : [toolName];
+const globalTools = qwen ? [...reviewTools, 'subagent', 'workflow']
+  : [...new Set([toolName, 'present', 'list_agents', 'send_message'])];
 
 for (const name of globalTools) {
   registerTool(ctx.tools, name);
@@ -232,11 +250,17 @@ if (scenario === 'bypass') {
   ctx.on('tools/pre-execute', async () => ({ kind: 'allow' }), { prepend: true });
 }
 
+// Путь вне корня не обязан существовать: факты пути читают только lstat компонентов.
+const protectedTarget = {
+  'automatic-outside': path.join(path.dirname(scratch), 'tool-registry-outside.txt'),
+  'automatic-protected': path.join(root, '.env'),
+}[scenario];
 const argumentsForCall = toolName === 'bash'
   ? { command: 'pwd', description: 'Тест штатного вызова shell' }
   : toolName === 'web_search' ? { queries: ['Harness documentation'] }
     : toolName === 'web_fetch' ? { url: 'https://example.org/' }
-      : { file_path: `${root}/new.txt`, content: 'ok' };
+      : toolName === 'read_mcp_resource' ? { server: 'grigdesk-work' }
+        : { file_path: protectedTarget ?? `${root}/new.txt`, content: 'ok' };
 /**
  * Native executor alpha.2 принимает очередь model tool calls.
  * Проба ждёт отдельный результат для каждого вызова.
@@ -315,7 +339,9 @@ if (qwen) {
   answers.get('other-call')('rejected');
   assert.equal((await second).isError, true);
   assert.equal(effects, 1);
-} else if (['automatic', 'automatic-bash', 'readonly-read'].includes(scenario)
+} else if (['automatic', 'automatic-bash', 'readonly-read', 'automatic-outside',
+  'automatic-present', 'default-present', 'readonly-present', 'automatic-list-agents',
+  'automatic-read-mcp-resource', 'default-read-mcp-resource', 'readonly-read-mcp-resource'].includes(scenario)
   || ['web_search', 'web_fetch'].includes(toolName)) {
   assert.equal((await pending).isError, false);
   assert.equal(effects, 1);
@@ -356,7 +382,7 @@ if (qwen) {
     controller.abort();
     answer('allowed-once');
   } else {
-    const permitted = ['allow', 'frozen-args', 'automatic-hook-ask'].includes(scenario)
+    const permitted = ['allow', 'frozen-args', 'automatic-hook-ask', 'automatic-protected'].includes(scenario)
       || scenario.startsWith('swapped-');
 
     answer(permitted
@@ -365,7 +391,7 @@ if (qwen) {
 
   const result = await pending;
 
-  const allowed = ['allow', 'frozen-args', 'automatic-hook-ask'].includes(scenario);
+  const allowed = ['allow', 'frozen-args', 'automatic-hook-ask', 'automatic-protected'].includes(scenario);
 
   assert.equal(effects, allowed ? 1 : 0);
   assert.equal(result.isError, !allowed);

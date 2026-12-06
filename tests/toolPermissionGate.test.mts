@@ -10,6 +10,9 @@ for (const scenario of [
   'readonly-web-search', 'readonly-web-fetch',
   'readonly-read', 'readonly-write', 'child', 'frozen-args',
   'swapped-agent', 'swapped-args', 'swapped-definition',
+  'automatic-outside', 'automatic-protected', 'automatic-delegation',
+  'automatic-present', 'default-present', 'readonly-present', 'automatic-list-agents',
+  'automatic-read-mcp-resource', 'default-read-mcp-resource', 'readonly-read-mcp-resource',
   'qwen-child-read-ok', 'qwen-child-outside', 'qwen-child-nonreview',
   'qwen-delegation-deny', 'qwen-workflow-fg-allow', 'qwen-workflow-bg-deny',
 ]) {

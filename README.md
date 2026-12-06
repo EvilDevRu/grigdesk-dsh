@@ -144,6 +144,8 @@ The same workflow run builds the [Android bundles](#android-bundles).
 In GLM, `subagent` and `subagent_fork` wait for a result by default. Set `run_in_background: true`
 to let the subagent run in the background. When spawning an agent, you can choose its model
 and reasoning effort from the GLM catalog. A fork inherits its parent's model route.
+In GrigDesk, Harness announces the child session after it accepts the delegated prompt.
+If the launch is rejected, the parent receives the tool failure and can finish its reply.
 
 For GrigDesk-managed GLM schedules, the ELF advertises `glmManagedSchedule`.
 GrigDesk opens the target session under current permissions and authorizes each
@@ -155,6 +157,13 @@ For Qwen reviews in GrigDesk chats, the ELF advertises `qwenWorkflow`. Foregroun
 is allowed automatically in auto and read-only modes and requires approval in default mode.
 Its live children get read-only workspace tools.
 The parent turn owns their execution and cancellation.
+
+The GrigDesk chat tool policy classifies tools by effect. Session-internal tools — reads and
+search, planning, `ask_user_question`, `present`, agent-tree listings, own background jobs and
+MCP resource listings and resource reads — never ask in any mode. In auto, `bash`, `write` and
+`edit` are decided by the native sandbox across every granted root; a question remains for
+protected or unverifiable file paths and for explicit `sandbox_permissions` escalation. Every
+other tool asks in default and auto and is denied in read-only.
 
 ## Documentation
 

@@ -46,7 +46,7 @@ function decision(mode: string, name: string, args = {}, pathFacts = ordinaryPat
 
 test('обычная правка различает три режима и не подменяет неизвестный режим', () => {
   assert.equal(decision('default', 'write').kind, 'ask');
-  assert.equal(decision('auto', 'write').kind, 'allow');
+  assert.equal(decision('auto', 'write').kind, 'native');
   assert.equal(decision('read-only', 'write').kind, 'deny');
   assert.equal(decision('invented', 'read').kind, 'deny');
 });
@@ -81,22 +81,53 @@ test('auto не подменяет штатную песочницу собст�
   }).kind, 'ask');
 });
 
-test('чувствительные, внешние и неоднозначные пути не получают автоматическую запись', () => {
+test('чувствительные и неоднозначные пути не получают автоматическую запись', () => {
   for (const facts of [
-    { ...ordinaryPath, inside: false },
     { ...ordinaryPath, sensitive: true },
     { ...ordinaryPath, uncertain: true },
+    { ...ordinaryPath, inside: false, sensitive: true },
   ]) {
     assert.equal(decision('auto', 'edit', {}, facts).kind, 'ask');
   }
+
+  assert.equal(decideToolPermission({ mode: 'auto', name: 'write', args: {}, trusted: true }).kind, 'ask');
+  assert.match(String(decision('auto', 'edit', {}, { ...ordinaryPath, sensitive: true }).reason),
+    /защищённого или непроверяемого пути/u);
 });
 
-test('штатные чтение и внутренние действия доступны без дублирующего разрешения', () => {
+/**
+ * Путь вне cwd в auto решает штатная песочница: она знает все выданные корни записи,
+ * а вопрос gate не расширяет её права. Явное расширение доступа идёт отдельным вопросом инструмента.
+ */
+test('auto передаёт запись вне cwd песочнице вместо бесполезного вопроса', () => {
+  const outside = { ...ordinaryPath, inside: false };
+
+  assert.equal(decision('auto', 'write', {}, outside).kind, 'native');
+  assert.equal(decision('auto', 'edit', {}, outside).kind, 'native');
+  assert.equal(decision('default', 'write', {}, outside).kind, 'ask');
+  assert.equal(decision('read-only', 'edit', {}, outside).kind, 'deny');
+  assert.equal(decision('auto', 'write', {}, ordinaryPath).kind, 'native');
+  assert.equal(decideToolPermission({
+    mode: 'auto',
+    name: 'write',
+    args: {},
+    pathFacts: outside,
+    trusted: false,
+  }).kind, 'ask');
+});
+
+test('внутренние инструменты сессии доступны без вопроса во всех режимах', () => {
   for (const name of ['read', 'glob', 'grep', 'read_image', 'skill', 'todo_write',
-    'get_goal', 'create_goal', 'update_goal', 'ask_user_question', 'exit_plan_mode']) {
+    'get_goal', 'create_goal', 'update_goal', 'ask_user_question', 'exit_plan_mode',
+    'present', 'list_subagent_models', 'list_agents', 'wait_agent',
+    'job_list', 'job_output', 'job_kill',
+    'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource']) {
     for (const mode of ['default', 'auto', 'read-only']) {
       assert.equal(decision(mode, name).kind, 'allow', `${mode}: ${name}`);
     }
+
+    assert.equal(decideToolPermission({ mode: 'auto', name, args: {}, trusted: false }).kind, 'ask');
+    assert.equal(decideToolPermission({ mode: 'read-only', name, args: {}, trusted: false }).kind, 'deny');
   }
 
   assert.equal(decideToolPermission({
@@ -106,6 +137,15 @@ test('штатные чтение и внутренние действия до�
     pathFacts: ordinaryPath,
     trusted: false,
   }).kind, 'ask');
+});
+
+test('делегирование и остальной MCP не становятся внутренними действиями', () => {
+  for (const name of ['subagent', 'subagent_fork', 'send_message', 'interrupt_agent', 'workflow',
+    'cordis_inspect', 'mcp__project__tool']) {
+    assert.equal(decision('auto', name).kind, 'ask', name);
+    assert.equal(decision('default', name).kind, 'ask', name);
+    assert.equal(decision('read-only', name).kind, 'deny', name);
+  }
 });
 
 test('штатный веб-поиск и чтение страниц не требуют вопроса во всех трёх режимах', () => {

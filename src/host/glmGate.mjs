@@ -119,19 +119,24 @@ export async function apply(ctx, config) {
   }
 
   /**
-   * Публикует родительскую связь один раз, даже если append синхронно вызывает observers.
-   * Отменённый или ещё не созданный ребёнок остаётся без подтверждённой связи.
+   * Публикует связь один раз после принятия поручения в дочерней сессии.
+   * Готовность gate сама по себе не означает, что Harness принял запуск ребёнка.
    */
   function announceIfReady(session) {
     const child = lineage.get(session);
 
-    if (!child?.descriptor || !child.link || !ready.has(session) || child.announced || fatal
-      || child.descriptor.mode !== child.link.mode) {
+    if (!child?.admitted || !child.descriptor || !child.link || !ready.has(session)
+      || child.announced || fatal || child.descriptor.mode !== child.link.mode) {
       return;
     }
 
     child.announced = true;
-    child.parent.append('grigdesk/glm-delegation', child.link);
+
+    try {
+      child.parent.append('grigdesk/glm-delegation', child.link);
+    } catch {
+      broken(ctx.agents.get(session.id));
+    }
   }
 
   /**
@@ -294,6 +299,8 @@ export async function apply(ctx, config) {
         state.link = link;
         state.workflow = workflow;
         state.parent = exec.agent.session;
+        state.resumed = resumed;
+
         if (resumed) {
           state.descriptor = agent.session.ownEvents().find((event) =>
             event.type === 'subagent/descriptor' && event.data.mode === 'continuable')?.data;
@@ -322,13 +329,25 @@ export async function apply(ctx, config) {
         sessionId: agent.session.id,
         agentId: agent.id,
       });
-      announceIfReady(agent.session);
     } catch {
       broken(agent);
     }
   }, { global: true });
 
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'subagent/catalog') {
+      const childSession = ctx.agents.get(event.data.childId)?.session;
+      const child = childSession && lineage.get(childSession);
+
+      if (child?.parent === session && !child.resumed && child.link.mode === event.data.mode) {
+        child.admitted = true;
+        // Родительский append завершится после рассылки каталога его наблюдателям.
+        queueMicrotask(() => announceIfReady(childSession));
+      }
+
+      return;
+    }
+
     if (event.type === 'plan/mode') {
       if (event.data.active) {
         planning.add(session);
@@ -350,13 +369,30 @@ export async function apply(ctx, config) {
       }
 
       child.descriptor = event.data;
-      announceIfReady(session);
     } catch {
       broken();
     }
   }, { global: true });
 
+  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    const child = lineage.get(agent.session);
+    const { proof } = active.getStore() ?? {};
+    const source = message.source;
+
+    if (!child?.resumed || child.admitted || proof?.name !== 'send_message'
+      || proof.sessionId !== child.link.parentSessionId || proof.turn !== child.link.parentTurn
+      || proof.callId !== child.link.parentCallId || source?.kind !== 'agent-message'
+      || source.senderSessionId !== child.link.parentSessionId) {
+      return;
+    }
+
+    child.admitted = true;
+    announceIfReady(agent.session);
+  }, { global: true });
+
   ctx.on('agent/pre-step', async ({ agent }, next) => {
+    announceIfReady(agent.session);
+
     if (fatal || !ready.has(agent.session)
       || agent.session.header.origin === 'subagent' && !lineage.get(agent.session)?.announced) {
       broken(agent);
