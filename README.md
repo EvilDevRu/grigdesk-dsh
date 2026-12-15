@@ -45,17 +45,22 @@ npm i -g @grigdesk/dsh
 
 The installer downloads the standalone binary for your platform and verifies its SHA-256 against `manifest.json`.
 The npm installer supports Linux x64, Linux ARM64, and macOS on Apple Silicon.
-By default, it keeps binaries under `~/.local/share/grigdesk-dsh/` and adds command links to `~/.local/bin`.
-The global npm installation provides `dsh`, `deepseek`, and `glm`. Use `dsh chat -p qwen` to open Qwen.
-The installer adds the short `qwen` alias when that name is free in your `PATH`.
+By default, it keeps binaries under `~/.local/share/grigdesk-dsh/`.
+Run `dsh` to choose a provider, or start a chat directly with `deepseek`, `glm`, or `qwen`.
+If `qwen` is a verified user-owned npm link to Qwen Code, the installer saves it as
+`qwen-code` before assigning `qwen` to DSH. If the name is taken by another program
+or `qwen-code` points elsewhere, use `dsh chat -p qwen`.
+If updating Qwen Code restores its `qwen` link, run `dsh install` to use DSH again.
 If npm skipped the install script, run `dsh install` to fetch the binary.
 See the [npm package documentation](npm/README.md) for mirrors and custom install paths.
 
 ### In GrigDesk
 
-In a compatible version of GrigDesk, open **Settings → AI providers → Providers → DeepSeek or GLM → Overview**.
+In GrigDesk, open **Settings → AI providers → Providers → DeepSeek, GLM or Qwen → Overview**.
 Select **Install** to download a compatible stable release for the server's platform.
-DeepSeek and GLM share the installation and use separate access settings.
+All three providers share one installation. With a GrigDesk version that supports terminal commands,
+installing or reinstalling Harness also sets up the commands on the server under `~/.local/bin`.
+Make sure your shell includes that directory in `PATH`.
 
 ### Download the binary
 
@@ -104,10 +109,13 @@ from **Artifacts**. Each bundle contains the `.so` libraries for APK packaging a
 
 ## Terminal chat
 
-Add an API key with `dsh login` or set the environment variable for your connection.
-Run `deepseek`, `glm`, or `dsh chat -p qwen` from your project directory. For a manual download,
+Use `dsh login` to choose a provider and add its API key, or set the environment variable for your connection.
+Run `deepseek login`, `glm login`, or `qwen login` to sign in directly.
+Run `dsh`, `deepseek`, `glm`, or `qwen` from your project directory. For a manual download,
 use the binary path, for example `./dsh-linux-x64 login` to set up the key and `./dsh-linux-x64 chat`
 to open a chat. Use the arrow keys or left-click to select a connection and access mode.
+`deepseek chat --glm-mode coding-plan` opens GLM, and
+`deepseek chat --qwen-service token-plan` opens Qwen. Both flags also accept `--option=value`.
 When DSH reuses GrigDesk's Qwen API key, it also uses the saved API service and region.
 For Qwen, `dsh login --status` shows where the API key came from. A Qwen Code sign-in belongs to that CLI.
 Press Ctrl+C once to close a startup menu or cancel a running turn.
@@ -121,6 +129,11 @@ reasoning effort, working directory, and current prompt. Set `NO_COLOR=1` to rem
 colors and text styling.
 Sessions and chat settings are stored in `~/.deepseek/cli/` by default. Use `/model` to change the model
 and `/effort` to set reasoning effort when the model supports it. [Chat setup (Russian)](docs/development.md#терминальный-чат)
+
+| DeepSeek | DSH |
+|---|---|
+| [V4.1 Flash](https://api-docs.deepseek.com/news/news261214/) | `dsh chat -p deepseek -m deepseek-flash` |
+| V4 Pro | `dsh chat -p deepseek -m deepseek-v4-pro` |
 
 ## Updates and compatibility
 

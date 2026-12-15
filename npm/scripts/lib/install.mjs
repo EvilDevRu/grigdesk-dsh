@@ -4,13 +4,15 @@
  * Уже установленная версия с совпавшей суммой не скачивается повторно.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { constants, createWriteStream } from 'node:fs';
+import { createWriteStream } from 'node:fs';
 import {
-  access, chmod, lstat, mkdir, open, readFile, readlink, realpath, rename, rm, stat, symlink, unlink,
+  chmod, lstat, mkdir, open, readFile, realpath, rename, rm, symlink,
 } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
+import { applyCommands, COMMANDS, planCommands } from '../../../lib/node/harnessCommands.ts';
 import {
   binaryPath, commandDirectory, currentLink, dataHome, downloadBase, versionDirectory,
 } from './layout.mjs';
@@ -18,7 +20,7 @@ import {
 const MANIFEST_FORMAT = 1;
 const MANIFEST_TIMEOUT_MS = 30000;
 const DOWNLOAD_TIMEOUT_MS = 20 * 60 * 1000;
-export const COMMANDS = Object.freeze(['dsh', 'deepseek', 'glm', 'qwen']);
+export { COMMANDS };
 
 /**
  * Читает manifest.json релиза и выбирает asset платформы. Только полный SHA-256 и
@@ -151,68 +153,42 @@ export async function switchCurrent(home, tag) {
 }
 
 /**
- * Команды в ~/.local/bin ссылаются на launcher'ы пакета. Короткий qwen создаётся,
- * только если он свободен в PATH. При совпадении доступна команда dsh chat -p qwen.
- * @param {{ packageDirectory: string, env?: NodeJS.ProcessEnv, log?: (line: string) => void }} options
+ * На новом профиле ~/.local/bin может ещё не входить в PATH. В таком случае
+ * добавляем qwen рядом с уже установленной командой dsh этого же npm-пакета.
+ * Явный каталог имеет приоритет, в том числе при установке в отдельный профиль.
  */
-export async function linkCommands({ packageDirectory, env = process.env, log = () => {} }) {
+async function launcherDirectory(packageDirectory, env) {
   const directory = commandDirectory(env);
+  const search = (env.PATH ?? '').split(path.delimiter);
 
-  await mkdir(directory, { recursive: true, mode: 0o755 });
-
-  for (const command of COMMANDS) {
-    const file = path.join(directory, command);
-    const target = path.join(packageDirectory, 'bin', `${command === 'dsh' ? 'deepseek' : command}.mjs`);
-    const info = await lstat(file).catch(() => null);
-
-    if (info?.isSymbolicLink()) {
-      const current = await readlink(file).catch(() => null);
-
-      if (current && path.resolve(directory, current) === target) {
-        continue;
-      }
-
-      const pointsToUs = await realpathOrNull(file);
-
-      if (!pointsToUs?.startsWith(`${path.resolve(packageDirectory)}${path.sep}`)) {
-        log(`Пропускаю ${file}: ссылка ведёт на чужую программу`);
-        continue;
-      }
-
-      await unlink(file);
-    } else if (info) {
-      log(`Пропускаю ${file}: уже существует ${info.isDirectory() ? 'каталог' : 'файл'}`);
-      continue;
-    }
-
-    if (command === 'qwen' && await hasOtherCommand(command, target, env.PATH)) {
-      log('Команда qwen уже есть в PATH. Для Qwen в DSH используйте `dsh chat -p qwen`.');
-      continue;
-    }
-
-    await symlink(target, file);
-    log(`Команда ${command} → ${file}`);
+  if (env.GRIGDESK_DEEPSEEK_BIN_DIR || search.includes(directory)) {
+    return directory;
   }
 
-  return directory;
+  const bin = path.resolve(packageDirectory, '../../../../bin');
+  const entry = path.join(packageDirectory, 'bin', 'deepseek.mjs');
+
+  return search.includes(bin) && await realpathOrNull(path.join(bin, 'dsh')) === entry ? bin : directory;
 }
 
 /**
- * Смотрим исполняемые файлы во всём PATH перед созданием необязательного алиаса.
- * Символическая ссылка на тот же launcher не считается сторонней командой.
+ * npm владеет тремя обязательными ссылками. Четвёртая требует проверки Qwen Code
+ * до замены, поэтому ею управляет тот же установщик, что и при установке ELF.
+ * @param {{ packageDirectory: string, env?: NodeJS.ProcessEnv, log?: (line: string) => void }} options
  */
-async function hasOtherCommand(command, target, searchPath = '') {
-  for (const directory of searchPath.split(path.delimiter)) {
-    const candidate = path.resolve(directory, command);
-    const info = await stat(candidate).catch(() => null);
+export async function linkCommands({ packageDirectory, env = process.env, log = () => {} }) {
+  const directory = await launcherDirectory(packageDirectory, env);
+  const plan = await planCommands({
+    directory,
+    home: env.HOME ?? os.homedir(),
+    searchPath: env.PATH ?? '',
+  }, packageDirectory, false, true);
 
-    if (info?.isFile() && await access(candidate, constants.X_OK).then(() => true, () => false)
-      && await realpathOrNull(candidate) !== target) {
-      return true;
-    }
+  for (const warning of await applyCommands(plan)) {
+    log(warning.message);
   }
 
-  return false;
+  return directory;
 }
 
 async function executable(file) {

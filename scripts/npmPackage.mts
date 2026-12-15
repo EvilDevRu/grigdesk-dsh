@@ -69,6 +69,20 @@ export async function stageNpmPackage(options: {
     await fs.cp(path.join(options.source, name), path.join(options.staging, name), { recursive: true });
   }
 
+  // Общая логика терминальных команд остаётся внутри tarball.
+  // У пользователя npm работает с Node 18 без загрузчика TypeScript.
+  const installer = 'scripts/lib/install.mjs';
+  const { build } = await import('esbuild');
+
+  await build({
+    entryPoints: [path.join(options.source, installer)],
+    outfile: path.join(options.staging, installer),
+    bundle: true,
+    platform: 'node',
+    target: 'node18',
+    format: 'esm',
+  });
+
   await fs.copyFile(options.license, path.join(options.staging, 'LICENSE'));
 
   const packageFile = path.join(options.staging, 'package.json');

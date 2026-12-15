@@ -132,7 +132,13 @@ grigdesk-dsh-ctl help
 `install` проверяет локальный кандидат в приватном промежуточном каталоге. Он сверяет
 SHA-256, `--runtime-info`, полный `--verify` и контракт GrigDesk, сохраняет прежний
 бинарник в `releases/<sha256>/` и атомарно заменяет файл. Следующие ходы используют
-новую версию без перезапуска сервера.
+новую версию без перезапуска сервера. На Linux и macOS команда `grigdesk-dsh-ctl install`
+после публикации настраивает терминальные команды в `~/.local/bin` или
+`GRIGDESK_DEEPSEEK_BIN_DIR`. Технический вызов `npm run install:binary` ставит только ELF.
+При переустановке проверка конфликтов пропускает этот ELF по реальному пути и
+проверяет остальные записи PATH. При переносе Qwen Code установщик ELF записывает
+исходный путь и ссылку рядом с бинарником. GrigDesk использует эту квитанцию при
+удалении, в том числе после смены версии Node и PATH.
 
 ## Терминальный чат
 
@@ -140,10 +146,16 @@ SHA-256, `--runtime-info`, полный `--verify` и контракт GrigDesk,
 
 ```bash
 npm i -g @grigdesk/dsh
+dsh                 # выбор исполнителя
 deepseek            # чат DeepSeek в текущей папке
 glm                 # чат GLM (Z.ai)
-dsh chat -p qwen    # чат Qwen; qwen доступен, если имя свободно в PATH
+qwen                # чат Qwen в DSH
+qwen-code           # прежний Qwen Code после переноса ссылки npm
 ```
+
+При вызове `deepseek chat` параметры `--glm-mode` и `--qwen-service` передаются
+штатному парсеру, который выбирает поставщика. Поддерживаются формы с пробелом
+и с `=`. Для входа с выбором поставщика используйте `dsh login`.
 
 Пакет в npm крошечный: `postinstall` скачивает ELF своей версии из GitHub Release
 того же тега (`manifest.json` → asset платформы → SHA-256) и хранит версии рядом,
@@ -152,19 +164,28 @@ dsh chat -p qwen    # чат Qwen; qwen доступен, если имя сво
 ```
 ~/.local/share/grigdesk-dsh/versions/v1.2.3/deepseek   # ELF по версиям
 ~/.local/share/grigdesk-dsh/current -> versions/v1.2.3 # действующая версия
-~/.local/bin/deepseek, glm, qwen                       # команды (ссылки на launcher'ы)
+~/.local/bin/dsh, deepseek, glm, qwen                  # команды терминала
 ~/.deepseek/cli/…                                     # сессии и настройки терминального чата
 ```
 
-GrigDesk находит ту же установку через `current/deepseek` и зовёт ELF с прежними
-аргументами — терминал и приложение делят одну поставку и один распакованный runtime
-в `~/.grigdesk/runtimes/deepseek/`. Без сети при установке помогает
+Если `~/.local/bin` нет в PATH, глобальная установка ищет каталог своей команды `dsh`
+и добавляет туда `qwen`. Если `qwen` уже ведёт на `@qwen-code/qwen-code` в пользовательском
+prefix npm, установщик сверяет цель с `bin.qwen` пакета и сохраняет исходную ссылку под именем
+`qwen-code` в том же каталоге. При удалении npm-пакета DSH оставшаяся команда `qwen`
+снова запускает Qwen Code. Если обновление Qwen Code вернуло исходное имя, выполните
+`dsh install`. При совпадении обеих ссылок на одну точку входа установщик повторно
+использует `qwen-code`. Если имя занято другой программой, переноса нет, используйте
+`dsh chat -p qwen`. Локальная npm-зависимость не меняет команды профиля.
+
+Карточка GrigDesk обслуживает собственную копию Harness. Внешнюю установку можно выбрать через
+`GRIGDESK_DEEPSEEK_BIN`, указав абсолютный путь к `current/deepseek`. Без сети при установке помогает
 `npm i -g --ignore-scripts @grigdesk/dsh && deepseek install`. Зеркало релизов —
 `GRIGDESK_DEEPSEEK_DOWNLOAD_BASE`, другие каталоги — `GRIGDESK_DEEPSEEK_DATA_HOME`
 и `GRIGDESK_DEEPSEEK_BIN_DIR`.
 
-Публикация пакета идёт локально, как и допуск GLM: `grigdesk-dsh-ctl publish-npm --tag vX.Y.Z`
-проверяет manifest релиза, собирает tarball с версией тега и выполняет `npm publish`
+Публикация пакета идёт локально. `grigdesk-dsh-ctl publish-npm --tag vX.Y.Z`
+проверяет manifest релиза, включает `lib/node/harnessCommands.ts` в установщик через esbuild
+для Node 18, собирает tarball с версией тега и выполняет `npm publish`
 с токеном из `~/.npmrc`; prerelease уходит с dist-tag `next`. `--dry-run` показывает команду.
 
 ### Работа с чатом
@@ -185,6 +206,14 @@ GrigDesk находит ту же установку через `current/deepsee
 | GLM API | `ZAI_API_KEY` и `-p glm --glm-mode api` |
 | GLM Coding Plan | `ZAI_CODING_API_KEY` и `-p glm --glm-mode coding-plan` |
 | Qwen | `QWEN_API_KEY` и `-p qwen --qwen-service model-studio` или `--qwen-service token-plan` |
+
+Новая сессия DeepSeek в ACP и терминале начинается с `deepseek-flash` (текст и изображения).
+Эта же модель по умолчанию обслуживает веб-поиск. Для текстовой V4 Pro укажите
+`-m deepseek-v4-pro`. В [обновлении от 14 декабря](https://api-docs.deepseek.com/news/news261214/)
+DeepSeek перевёл `deepseek-flash` на V4.1-Flash-1214, сохранив идентификатор API.
+При продолжении сессии, а также для `-m` и `/model` терминал заменяет старые ID
+`deepseek-v4-flash` и `deepseek-v4-flash-vision-exp` на `deepseek-flash`, если та есть
+в каталоге DeepSeek API. Выбор Pro и модели других поставщиков сохраняются.
 
 Ключ не обязан жить в окружении: `dsh login` (или `glm login`, `dsh login qwen`) спрашивает
 подключение, читает ключ скрыто, без эха и истории оболочки, и сохраняет его в

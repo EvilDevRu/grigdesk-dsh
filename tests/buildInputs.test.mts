@@ -15,6 +15,7 @@ import { verifyDeepSeekSnapshot } from '../scripts/deepseekVendorManifest.ts';
 import { sha256, sha256File } from '../lib/node/hash.ts';
 import { componentNodeRuntimeManifest, readTargetNodeRuntime } from '../lib/node/nodeRuntime.ts';
 import { dshArtifactsPath } from '../lib/runtime/dshHome.ts';
+import { openChatAcp, record } from '../src/launcher/chatAcp.ts';
 import { createDeepSeekVendorFixture, selectedDeepSeekVendor } from './helpers/deepseekVendor.mts';
 import { testDeepSeekRuntimeDependencies } from './helpers/deepseekBinary.mts';
 
@@ -223,6 +224,56 @@ describe('vendor manifest и sync CLI принадлежат scripts пакет�
   });
 });
 
+/**
+ * На собранном Harness проверяем весь путь до меню ACP. Локальный адрес отключает
+ * чтение публичного /models, поэтому результат определяется только встроенным каталогом.
+ */
+async function checkDeepSeekModels(node: string, generation: string, cwd: string): Promise<void> {
+  const search = await exec(node, ['--input-type=module', '-e',
+    "import { DEEPSEEK_DEFAULT_MODEL } from '@deepseek-ai/dsh-web-search-deepseek';"
+    + 'console.log(DEEPSEEK_DEFAULT_MODEL);',
+  ], { cwd: generation });
+
+  assert.equal(search.stdout.trim(), 'deepseek-flash');
+
+  const client = openChatAcp({
+    command: node,
+    args: [path.join(generation, 'entry.mjs'), '--profile', 'acp'],
+    cwd,
+    env: {
+      PATH: process.env.PATH,
+      HOME: cwd,
+      TMPDIR: cwd,
+      DSH_HOME: path.join(cwd, 'home'),
+      DSH_TELEMETRY_DISABLED: '1',
+      DEEPSEEK_API_KEY: 'test-key',
+      DEEPSEEK_BASE_URL: 'http://127.0.0.1:1/anthropic',
+    },
+    update: () => undefined,
+    approve: async () => ({ outcome: { outcome: 'cancelled' } }),
+  });
+
+  try {
+    const init = await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    const capabilities = record(init.agentCapabilities);
+
+    assert.equal(record(capabilities.promptCapabilities).image, true);
+
+    const { configOptions } = await client.request('session/new', { cwd, mcpServers: [] });
+    assert.ok(Array.isArray(configOptions));
+    const model = configOptions.find((entry) => entry.id === 'model');
+    const group = model.options.find((entry: { group: string }) => entry.group === 'deepseek-official');
+
+    assert.equal(model.currentValue, '["deepseek-official","deepseek-flash"]');
+    assert.deepEqual(group.options.map((entry: { value: string }) => entry.value), [
+      model.currentValue,
+      '["deepseek-official","deepseek-v4-pro"]',
+    ]);
+  } finally {
+    await client.close();
+  }
+}
+
 describe('builder принадлежит пакету и не требует server', () => {
   it('строит из другого cwd и отказывает при изменении входов во время сборки', {
     // Холодная подготовка и две сборки делят общий срок; каждая команда ограничена отдельно.
@@ -304,6 +355,9 @@ describe('builder принадлежит пакету и не требует ser
     assert.deepEqual(await verifyDeepSeekSnapshot(copiedVendor), snapshotBefore,
       'Успешная сборка не создаёт зависимости или compiled-файлы в vendor');
     assert.equal(metadata.inputIdentity.nativeAbi, worker.abi);
+    await t.test('ACP и поиск используют Flash, в меню есть Pro и нет дубля Flash', async () => {
+      await checkDeepSeekModels(worker.node, generation, cwd);
+    });
     await writeFile(path.join(dshArtifactsPath({ env: process.env, home: os.homedir() }),
       'new-package-runtime.json'), JSON.stringify(metadata));
 

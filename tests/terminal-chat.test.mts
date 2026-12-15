@@ -8,6 +8,32 @@ import test from 'node:test';
 import { GLM_ROUTE_KEY_ENV } from '../lib/glm/contract.ts';
 import { openChatAcp } from '../src/launcher/chatAcp.ts';
 import { createChatProfile, parseChatOptions } from '../src/launcher/chatProfile.ts';
+import { resolveChatOption } from '../src/launcher/terminalChat.ts';
+
+test('старые имена Flash выбирают только доступную модель официального API', () => {
+  const flash = { value: '["deepseek-official","deepseek-flash"]', name: 'DeepSeek-V4.1-Flash' };
+  const pro = { value: '["deepseek-official","deepseek-v4-pro"]', name: 'DeepSeek-V4-Pro' };
+  const other = { value: '["qwen","deepseek-flash"]', name: 'Flash' };
+  const choices = [other, flash, pro];
+
+  for (const id of ['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp']) {
+    const old = { value: JSON.stringify(['deepseek-official', id]), name: id };
+
+    assert.equal(resolveChatOption('model', choices, id), flash.value);
+    assert.equal(resolveChatOption('model', choices, old.value), flash.value);
+    assert.equal(resolveChatOption('model', [...choices, old], id), flash.value);
+    assert.equal(resolveChatOption('model', [old, pro], id), old.value);
+    const custom = { value: JSON.stringify(['qwen', id]), name: id };
+
+    assert.equal(resolveChatOption('model', [...choices, custom], id), custom.value);
+    assert.equal(resolveChatOption('model', [other, pro], id), undefined);
+    assert.equal(resolveChatOption('model', choices, JSON.stringify(['qwen', id])), undefined);
+    assert.equal(resolveChatOption('reasoning_effort', choices, id), undefined);
+  }
+
+  assert.equal(resolveChatOption('model', choices, 'deepseek-v4-pro'), pro.value);
+  assert.equal(resolveChatOption('model', choices, 'deepseek-flash-1214'), undefined);
+});
 
 test('параметры терминального чата выбирают одно подключение, разрешения и рабочую папку', () => {
   const args = ['--glm-mode', 'coding-plan', '-C', 'папка проекта', '--mode', 'read-only'];

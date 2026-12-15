@@ -81,6 +81,43 @@ else if (process.argv.includes('--verify')) {
   await fs.writeFile(binary, script, { mode: 0o755 });
 }
 
+test('ctl install добавляет четыре команды после проверки, передаёт флаги и сохраняет выбор', async (t) => {
+  const { root, options, info } = await fixture(t);
+  const directory = path.join(root, '.local/bin');
+  const target = path.join(root, "Harness 'test' $HOME");
+  const ctl = fileURLToPath(new URL('../scripts/cli.mts', import.meta.url));
+  const args = [
+    ctl, 'install', '--binary', options.binary, '--target', target,
+    '--host-contract', options.hostContract, '--releases-dir', options.releasesDir,
+  ];
+  const env = {
+    HOME: root,
+    PATH: directory,
+    GRIGDESK_DEEPSEEK_BIN_DIR: directory,
+  };
+
+  await writeStub(options.binary, info, `
+if (!process.argv.some((arg) => ['--runtime-info', '--verify'].includes(arg))) {
+  console.log(JSON.stringify(process.argv.slice(2)));
+  process.exit(0);
+}`);
+  await run(process.execPath, args, { env });
+  await run(process.execPath, args, { env });
+
+  const call = async (command: string, ...args: string[]) =>
+    JSON.parse((await run(command, args, { env })).stdout);
+
+  assert.deepEqual(await call('dsh'), ['chat']);
+  assert.deepEqual(await call('deepseek'), ['chat', '-p', 'deepseek']);
+  assert.deepEqual(await call('glm'), ['chat', '-p', 'glm']);
+  assert.deepEqual(await call('qwen'), ['chat', '-p', 'qwen']);
+  assert.deepEqual(await call('glm', 'login'), ['login', 'glm']);
+  assert.deepEqual(await call('deepseek', 'chat', '-p', 'qwen'), ['chat', '-p', 'qwen']);
+  assert.deepEqual(await call('dsh', 'login', '--status'), ['login', '--status']);
+  assert.deepEqual(await call('deepseek', '-C', 'a b'), ['chat', '-p', 'deepseek', '-C', 'a b']);
+  assert.deepEqual(await call('glm', '--version'), ['--version']);
+});
+
 test('первая установка публикует проверенные байты и не предполагает старую память', async (t) => {
   const { options, info } = await fixture(t);
   const before = await sha256File(options.binary);

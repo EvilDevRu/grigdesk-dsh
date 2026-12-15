@@ -6254,6 +6254,10 @@
       "sha256": "0c7a4f51a6afd4aa9759099586ddf5c7f161de1ed24e9e9a7b4abb2511245208"
     },
     {
+      "path": "deepseek-flash.patch",
+      "sha256": "c28139fdbd951084bc3da82cce51c433745507c60704cba1fe3a14bb33d1145f"
+    },
+    {
       "path": "embedded-settings-profile.patch",
       "sha256": "44b91cea101d5a067bcc95baf2f620cfe973a3e5e4d75d4a7ea6c9d935ebd2a9"
     },

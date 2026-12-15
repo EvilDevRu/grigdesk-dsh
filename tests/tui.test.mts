@@ -168,7 +168,7 @@ test('кадр держит поле и навигацию на экране п�
 
   // Модальный список заменяет область транскрипции и прячет курсор.
   model.modal = {
-    title: 'Модель', items: ['deepseek-v4-flash', 'deepseek-v4-pro'], selected: 1, offset: 0,
+    title: 'Модель', items: ['deepseek-flash', 'deepseek-v4-pro'], selected: 1, offset: 0,
   };
   const modal = assertFrame(model, 24, 12);
 
@@ -660,6 +660,14 @@ test('runTerminalChat: инструмент, разрешение и восст�
       } else if (method === 'session/resume') {
         update('user_message_chunk', { content: { text: 'Сохранённый запрос **как есть**' } },
           message.params.sessionId);
+        const old = '["deepseek-official","deepseek-v4-flash"]';
+        const flash = '["deepseek-official","deepseek-flash"]';
+        configOptions[0] = {
+          id: 'model', currentValue: old, options: [{ value: old }, { value: flash }],
+        };
+        send({ id, result: { configOptions } });
+      } else if (method === 'session/set_config_option') {
+        configOptions[0].currentValue = message.params.value;
         send({ id, result: { configOptions } });
       } else if (method === 'session/close') {
         send({ id, result: {} });
@@ -719,6 +727,7 @@ test('runTerminalChat: инструмент, разрешение и восст�
     assert.doesNotMatch(clean(output), /скрытая строка|\*\*Ответ\*\*/u);
     stdin.write('/resume сохранённая\r');
     await waitFor(/Сессия продолжена/u);
+    await waitFor(/deepseek-flash · high/u);
     assert.match(clean(output), /▌  Сохранённый запрос \*\*как есть\*\*/u);
     assert.doesNotMatch(clean(output), /Вы ›/u);
     stdin.write('/exit\r');

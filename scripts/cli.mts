@@ -1,11 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import { decodeDeepSeekRuntimeInfo } from '../lib/chat/deepSeekBinary.ts';
+import { applyCommands, planCommands } from '../lib/node/harnessCommands.ts';
 import { dshCacheHome, nodeCachePath } from '../lib/runtime/dshHome.ts';
 import { releaseAssetName } from '../lib/runtime/executable.ts';
 import { runCliMenu } from './cliMenu.mts';
@@ -31,7 +33,7 @@ const HELP = `grigdesk-dsh-ctl — сборка, проверка, допуск 
             --binary <ELF>
   admit     Живой smoke GLM; с --admit записывает допуск в compatibility/glm.json
             --binary <ELF> --mode api|coding-plan [--admit] [--force] [--model <модель>]
-  install   Установить ELF в GrigDesk штатным установщиком (атомарно, с резервом)
+  install   Установить ELF в GrigDesk и настроить команды dsh, deepseek, glm, qwen
             --binary <ELF> --target <путь> [--host-contract <файл>] [--releases-dir <каталог>]
             [--glm-mode api|coding-plan]
   release   Опубликовать GitHub Release с ELF, manifest.json и sha256
@@ -231,10 +233,15 @@ async function build({ values, flags }: Parsed): Promise<void> {
   process.stdout.write(`Готово: ${binary}\n`);
 }
 
+/**
+ * Настраиваем команды терминала только после успешных проверок и публикации ELF.
+ * Низкоуровневый install:binary по-прежнему касается только указанной копии.
+ */
 async function install({ values }: Parsed): Promise<void> {
+  const target = path.resolve(required(values, '--target'));
   const args = [
     '--binary', path.resolve(required(values, '--binary')),
-    '--target', path.resolve(required(values, '--target')),
+    '--target', target,
     '--host-contract', path.resolve(values.get('--host-contract') ?? HOST_CONTRACT),
   ];
 
@@ -247,6 +254,16 @@ async function install({ values }: Parsed): Promise<void> {
   }
 
   await ensureCode(await script('install.mts', args), 'установка ELF');
+
+  if (process.platform === 'linux' || process.platform === 'darwin') {
+    const home = os.homedir();
+    const directory = process.env.GRIGDESK_DEEPSEEK_BIN_DIR ?? path.join(home, '.local/bin');
+    const plan = await planCommands({ directory, home, searchPath: process.env.PATH ?? '' }, target);
+
+    for (const warning of await applyCommands(plan)) {
+      process.stderr.write(`${warning.message}\n`);
+    }
+  }
 }
 
 async function admit({ values, flags }: Parsed): Promise<void> {

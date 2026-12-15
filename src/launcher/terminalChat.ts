@@ -28,6 +28,9 @@ interface TrackedTool {
 }
 
 const abortOutcome = { outcome: { outcome: 'cancelled' } };
+const flashModel = '["deepseek-official","deepseek-flash"]';
+const legacyFlash = ['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp']
+  .map((name) => JSON.stringify(['deepseek-official', name]));
 const providerChoices: Choice<ChatProvider>[] = [
   { value: 'deepseek', name: 'DeepSeek' },
   { value: 'glm', name: 'GLM (Z.ai)' },
@@ -130,6 +133,27 @@ function modelId(value: string): string {
   }
 
   return value;
+}
+
+/**
+ * Флаг -m и команда /model принимают старые имена Flash из сохранённых команд.
+ * Старый ID может остаться в меню как текущая модель сессии даже после снятия с API.
+ * Заменяем только официальную пару и только при наличии актуального маршрута.
+ */
+export function resolveChatOption(id: string, choices: Choice[], requested: string): string | undefined {
+  const exact = choices.find((item) => item.value === requested || item.name === requested
+    || id === 'model' && modelId(item.value) === requested);
+
+  if (id === 'model' && choices.some((item) => item.value === flashModel)) {
+    const pair = exact?.value ?? (requested.startsWith('[')
+      ? requested : JSON.stringify(['deepseek-official', requested]));
+
+    if (legacyFlash.includes(pair)) {
+      return flashModel;
+    }
+  }
+
+  return exact?.value;
 }
 
 /**
@@ -408,6 +432,13 @@ export async function runTerminalChat(
           try {
             const resumed = await client.request('session/resume', { ...workspace, sessionId: id });
             config = resumed.configOptions;
+
+            const { current, choices } = configChoice(config, 'model');
+
+            if ((previous || !options.model) && current && legacyFlash.includes(current)
+              && choices.some((item) => item.value === flashModel)) {
+              await selectConfig('model', 'Модель', flashModel);
+            }
           } catch (error) {
             sessionId = previous;
             config = previousConfig;
@@ -435,8 +466,7 @@ export async function runTerminalChat(
             throw new Error(`Harness не предоставил настройку «${label}» для этой сессии.`);
           }
 
-          const value = requested !== undefined ? choices.find((item) => item.value === requested
-            || item.name === requested || id === 'model' && modelId(item.value) === requested)?.value
+          const value = requested !== undefined ? resolveChatOption(id, choices, requested)
             : await pick(view, label, choices, current);
 
           if (value === undefined && requested !== undefined) {

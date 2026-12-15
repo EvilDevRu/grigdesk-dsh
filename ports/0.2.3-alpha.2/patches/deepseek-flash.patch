@@ -1,0 +1,29 @@
+diff --git a/packages/bundle/acp-app/cordis.patch.yml b/packages/bundle/acp-app/cordis.patch.yml
+--- a/packages/bundle/acp-app/cordis.patch.yml
++++ b/packages/bundle/acp-app/cordis.patch.yml
+@@ -17,7 +17,7 @@
+       inject: [acpAppStartup]
+       config:
+         provider: deepseek-official
+-        model: deepseek-v4-flash
++        model: deepseek-flash
+
+ - id: hmr
+   disabled: true
+diff --git a/packages/web/web-search-deepseek/src/index.ts b/packages/web/web-search-deepseek/src/index.ts
+--- a/packages/web/web-search-deepseek/src/index.ts
++++ b/packages/web/web-search-deepseek/src/index.ts
+@@ -57,3 +57,3 @@
+   baseURL: Volatile<string | undefined>
+-  /** Anthropic-format model name. Defaults to `deepseek-v4-flash`. */
++  /** Модель поиска в формате Anthropic. По умолчанию используется `deepseek-flash`. */
+   model: Volatile<string>
+diff --git a/packages/web/web-search-deepseek/src/provider.ts b/packages/web/web-search-deepseek/src/provider.ts
+--- a/packages/web/web-search-deepseek/src/provider.ts
++++ b/packages/web/web-search-deepseek/src/provider.ts
+@@ -37,4 +37,4 @@
+ /** Default Anthropic-format model name (aligned with the repo's DeepSeek model vocabulary). */
+-export const DEEPSEEK_DEFAULT_MODEL = 'deepseek-v4-flash'
++export const DEEPSEEK_DEFAULT_MODEL = 'deepseek-flash'
+
+ /** Default `anthropic-version` header value. */

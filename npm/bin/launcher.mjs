@@ -1,7 +1,6 @@
 /**
- * Единый launcher трёх команд. Провайдер задаёт файл входа: glm и qwen открывают чат
- * своего провайдера, deepseek оставляет аргументы ELF без изменений. Служебные флаги
- * ELF (--version, --runtime-info, --verify, --help) всегда идут напрямую.
+ * dsh открывает выбор поставщика. Остальные команды выбирают его по имени.
+ * Служебные флаги и запуск ACP передаются непосредственно исполняемому файлу.
  */
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
@@ -9,12 +8,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  commandDirectory, dataHome, readCurrentElf, recordedDataHome, recordDataHome,
+  dataHome, readCurrentElf, recordedDataHome, recordDataHome,
 } from '../scripts/lib/layout.mjs';
 import { installVersion, linkCommands } from '../scripts/lib/install.mjs';
 import { describePlatform } from '../scripts/lib/platform.mjs';
 
-const ELF_FLAGS = new Set(['-V', '--version', '--runtime-info', '--verify', '--license', '--help', '--json']);
 const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGPIPE: 13, SIGTERM: 15 };
 export const packageDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -38,7 +36,7 @@ export async function launch(provider) {
     return 1;
   }
 
-  return await run(elf, provider ? forward(provider, args) : args);
+  return await run(elf, forward(provider, args));
 }
 
 /**
@@ -67,14 +65,16 @@ export async function install({ log = () => {}, env = process.env, fetchImpl = f
 
   await recordDataHome(packageDirectory, home);
 
-  const directory = commandDirectory(env);
-  const linked = await linkCommands({ packageDirectory, env, log }).then(() => true, (error) => {
-    log(`Команды не созданы: ${error.message}`);
+  // Локальная зависимость проекта не должна менять команды домашнего профиля.
+  if (env.npm_lifecycle_event === 'postinstall' && env.npm_config_global !== 'true') {
+    return 0;
+  }
 
-    return false;
+  const directory = await linkCommands({ packageDirectory, env, log }).catch((error) => {
+    log(`Команды не созданы: ${error.message}`);
   });
 
-  if (linked && !(env.PATH ?? '').split(path.delimiter).includes(directory)) {
+  if (directory && !(env.PATH ?? '').split(path.delimiter).includes(directory)) {
     log(`Добавьте ${directory} в PATH или откройте новый терминал`);
   }
 
@@ -84,26 +84,32 @@ export async function install({ log = () => {}, env = process.env, fetchImpl = f
 }
 
 const ACCOUNT_COMMANDS = new Set(['login', 'logout']);
+const CHAT_FLAGS = new Set([
+  '-p', '--provider', '-C', '--cd', '-m', '--model', '--effort', '--mode', '--resume', '--last',
+  '--glm-mode', '--qwen-service', '--add-dir', '--schedule', '--no-update-check', '-h',
+]);
 
 /**
- * glm/qwen без аргументов открывают чат; с флагами чата — добавляют провайдера;
- * `glm login` сохраняет ключ GLM. Служебные флаги ELF и явный chat -p не переиначиваем.
+ * Подставляем поставщика только для чата и входа без явного выбора.
+ * У deepseek параметры GLM и Qwen могут выбрать поставщика через штатный парсер.
+ * Служебные вызовы Harness, включая --profile acp, передаём напрямую.
  */
 export function forward(provider, args) {
-  if (args.length === 0 || ELF_FLAGS.has(args[0]) || args[0] === '--') {
-    return args.length === 0 ? ['chat', '-p', provider] : args;
+  const [first] = args;
+
+  if (ACCOUNT_COMMANDS.has(first)) {
+    return provider && args.length === 1 ? [first, provider] : args;
   }
 
-  if (ACCOUNT_COMMANDS.has(args[0])) {
-    return args.length > 1 ? args : [args[0], provider];
+  if (first && first !== 'chat' && !CHAT_FLAGS.has(first.split('=')[0]) && !/^-[pCm]./u.test(first)) {
+    return args;
   }
 
-  if (args[0] === 'chat') {
-    return args.some((arg) => arg === '-p' || arg.startsWith('--provider'))
-      ? args : ['chat', '-p', provider, ...args.slice(1)];
-  }
+  const flags = first === 'chat' ? args.slice(1) : args;
+  const selected = flags.some((arg) => arg.startsWith('-p') || /^--provider(?:=|$)/u.test(arg)
+    || provider === 'deepseek' && /^--(?:glm-mode|qwen-service)(?:=|$)/u.test(arg));
 
-  return ['chat', '-p', provider, ...args];
+  return provider && !selected ? ['chat', '-p', provider, ...flags] : ['chat', ...flags];
 }
 
 async function resolveHome(env = process.env) {

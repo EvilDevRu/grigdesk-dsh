@@ -6,9 +6,10 @@ Terminal commands for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek
 ```bash
 npm i -g @grigdesk/dsh
 
+dsh               # choose DeepSeek, GLM or Qwen
 deepseek          # DeepSeek chat in the current directory
 glm               # GLM (Z.ai) chat
-dsh chat -p qwen  # Qwen chat
+qwen              # Qwen chat in DSH
 ```
 
 The package itself is tiny. `postinstall` downloads the standalone binary for your platform from the
@@ -18,15 +19,23 @@ SHA-256 against `manifest.json`, and keeps every version side by side:
 ```
 ~/.local/share/grigdesk-dsh/versions/v1.2.3/deepseek   # binary
 ~/.local/share/grigdesk-dsh/current -> versions/v1.2.3
-~/.local/bin/dsh, deepseek, glm, qwen                  # command links (qwen when available)
+~/.local/bin/dsh, deepseek, glm, qwen                  # terminal commands
 ~/.deepseek/                                          # terminal chat sessions and settings
 ```
 
 Supported platforms: Linux x64, Linux ARM64, macOS on Apple Silicon.
-With an existing `qwen` command such as Qwen Code, use `dsh chat -p qwen` to choose DSH explicitly.
+If `~/.local/bin` is outside your `PATH`, the installer can add `qwen` next to npm's global `dsh`.
+If `qwen` is a user-owned npm link to `@qwen-code/qwen-code` under your home directory,
+the installer saves that link as `qwen-code` in the same directory. Run `qwen-code` for the
+original CLI. The `qwen` launcher falls back to Qwen Code after npm removes DSH.
+If updating Qwen Code restores its `qwen` link, run `dsh install` again. It reuses the saved
+link when both commands point to the same npm entry. If either name belongs to another
+program, use `dsh chat -p qwen`.
 
 The chat checks npm's `latest` version in the background and links to the matching release in the header.
 Use `npm i -g @grigdesk/dsh@latest` to upgrade, or `deepseek chat --no-update-check` to skip the check.
+Existing invocations such as `deepseek chat --glm-mode=coding-plan` and
+`deepseek chat --qwen-service=token-plan` open GLM and Qwen respectively.
 
 ## API keys
 
@@ -35,6 +44,8 @@ dsh login        # pick a provider, paste the key (hidden input) → ~/.deepseek
 dsh login --status
 dsh logout qwen
 ```
+
+For direct sign-in, use `deepseek login`, `glm login`, or `qwen login`.
 
 Keys are resolved in this order: the terminal environment (`DEEPSEEK_API_KEY`, `ZAI_API_KEY` or
 `ZAI_CODING_API_KEY` for GLM API / Coding Plan, `QWEN_API_KEY`) → `~/.deepseek/credentials.json` →
@@ -57,5 +68,6 @@ dsh install      # downloads later; repeat any time
 | `GRIGDESK_DEEPSEEK_DATA_HOME` | Where versions live (default `~/.local/share/grigdesk-dsh`) |
 | `GRIGDESK_DEEPSEEK_BIN_DIR` | Where command links are created (default `~/.local/bin`) |
 
-GrigDesk finds the same installation through `current/deepseek`, so the terminal and the app share one
-runtime. MIT — see the repository license.
+GrigDesk manages its own Harness installation. To select the npm binary explicitly,
+set `GRIGDESK_DEEPSEEK_BIN` to the absolute path of `current/deepseek`.
+MIT — see the repository license.
