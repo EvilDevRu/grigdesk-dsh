@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Точка входа npm bin для команды `qwen`; провайдер задаётся только именем файла.
+// Единственная точка входа npm bin: поставщик выбирается в чате или флагом -p.
 import { launch } from './launcher.mjs';
 
-launch('qwen').then((code) => {
+launch().then((code) => {
   process.exitCode = code;
 }, (error) => {
   process.stderr.write(`${error.message}\n`);

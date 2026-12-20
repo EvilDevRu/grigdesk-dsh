@@ -46,21 +46,24 @@ npm i -g @grigdesk/dsh
 The installer downloads the standalone binary for your platform and verifies its SHA-256 against `manifest.json`.
 The npm installer supports Linux x64, Linux ARM64, and macOS on Apple Silicon.
 By default, it keeps binaries under `~/.local/share/grigdesk-dsh/`.
-Run `dsh` to choose a provider, or start a chat directly with `deepseek`, `glm`, or `qwen`.
-If `qwen` is a verified user-owned npm link to Qwen Code, the installer saves it as
-`qwen-code` before assigning `qwen` to DSH. If the name is taken by another program
-or `qwen-code` points elsewhere, use `dsh chat -p qwen`.
-If updating Qwen Code restores its `qwen` link, run `dsh install` to use DSH again.
+Run `dsh` to choose a provider, or pass `-p deepseek`, `-p glm` or `-p qwen` to open that chat directly.
+The `dsh` command is npm's own `bin` link; if npm's global `bin` directory
+is outside your `PATH`, add it yourself.
 If npm skipped the install script, run `dsh install` to fetch the binary.
+Upgrades remove old DSH links to this package's retired launchers. Other commands are left in place.
 See the [npm package documentation](npm/README.md) for mirrors and custom install paths.
 
 ### In GrigDesk
 
 In GrigDesk, open **Settings → AI providers → Providers → DeepSeek, GLM or Qwen → Overview**.
-Select **Install** to download a compatible stable release for the server's platform.
-All three providers share one installation. With a GrigDesk version that supports terminal commands,
-installing or reinstalling Harness also sets up the commands on the server under `~/.local/bin`.
-Make sure your shell includes that directory in `PATH`.
+Select **Install** to install a compatible release using `npm i -g @grigdesk/dsh@<version>`.
+All three providers share the package with the terminal. GrigDesk uses the ELF path returned
+by the package through `current/deepseek`, adds npm's `bin` directory to PATH and shows the
+terminal check result in the maintenance dialog.
+During an update, GrigDesk checks the staged binary before switching the active version.
+If a check fails, subsequent turns continue to use the previous binary.
+For manual cleanup, run `dsh remove` before `npm uninstall -g @grigdesk/dsh`.
+Use `dsh remove --help` to see the syntax without deleting files.
 
 ### Download the binary
 
@@ -110,12 +113,12 @@ from **Artifacts**. Each bundle contains the `.so` libraries for APK packaging a
 ## Terminal chat
 
 Use `dsh login` to choose a provider and add its API key, or set the environment variable for your connection.
-Run `deepseek login`, `glm login`, or `qwen login` to sign in directly.
-Run `dsh`, `deepseek`, `glm`, or `qwen` from your project directory. For a manual download,
-use the binary path, for example `./dsh-linux-x64 login` to set up the key and `./dsh-linux-x64 chat`
-to open a chat. Use the arrow keys or left-click to select a connection and access mode.
-`deepseek chat --glm-mode coding-plan` opens GLM, and
-`deepseek chat --qwen-service token-plan` opens Qwen. Both flags also accept `--option=value`.
+Run `dsh login deepseek`, `dsh login glm`, or `dsh login qwen` to sign in directly.
+Run `dsh` from your project directory; `-p` picks the provider, for example `dsh chat -p glm`.
+For a manual download, use the binary path, for example `./dsh-linux-x64 login` to set up the key
+and `./dsh-linux-x64 chat` to open a chat. Use the arrow keys or left-click to select a connection
+and access mode. `dsh chat --glm-mode coding-plan` opens GLM, and
+`dsh chat --qwen-service token-plan` opens Qwen. Both flags also accept `--option=value`.
 When DSH reuses GrigDesk's Qwen API key, it also uses the saved API service and region.
 For Qwen, `dsh login --status` shows where the API key came from. A Qwen Code sign-in belongs to that CLI.
 Press Ctrl+C once to close a startup menu or cancel a running turn.
@@ -125,8 +128,15 @@ and fenced code as distinct blocks. Consecutive tool calls stay together, with e
 on the left and its output line count on the right. Click a tool row to show or hide its details.
 You can also select a visible row with `Tab`, toggle it with `Enter`, and return to the composer with `Esc`.
 Use `Alt+Enter` or paste to enter multiple lines. The footer shows the model,
-reasoning effort, working directory, and current prompt. Set `NO_COLOR=1` to remove
-colors and text styling.
+reasoning effort, working directory, and current prompt. While a turn runs, the composer shows
+a spinner, the current phase, and elapsed time, for example `⠙ Ответ модели… 12с`; until a tool
+returns, the phase names it, for example `Выполняет bash…`. The ACP bridge delivers text, reasoning,
+and tool results only after the session event is committed, so this line is the only motion until
+the first event. Model reasoning appears as a collapsed `Размышление` row with its line count and
+expands like a tool call. While the agent asks for permission or asks a question, the composer
+returns and the turn keeps running. `Ctrl+C` switches the line to `Отмена…` until the harness
+confirms; a tool that never returned is marked cancelled and does not affect later turns.
+Set `NO_COLOR=1` to remove colors and text styling.
 Sessions and chat settings are stored in `~/.deepseek/cli/` by default. Use `/model` to change the model
 and `/effort` to set reasoning effort when the model supports it. [Chat setup (Russian)](docs/development.md#терминальный-чат)
 
@@ -139,7 +149,7 @@ and `/effort` to set reasoning effort when the model supports it. [Chat setup (R
 
 The terminal chat checks `@grigdesk/dsh@latest` in npm in the background. The header links to the
 matching GitHub release when it is newer and has a binary for your platform. Checks use a 20-hour
-cache. Use `deepseek chat --no-update-check` to skip a check for a session. To upgrade an npm
+cache. Use `dsh chat --no-update-check` to skip a check for a session. To upgrade an npm
 installation, run `npm i -g @grigdesk/dsh@latest`.
 
 GrigDesk uses the npm version and checks its release manifest for platform, architecture,
@@ -163,7 +173,7 @@ If the launch is rejected, the parent receives the tool failure and can finish i
 For GrigDesk-managed GLM schedules, the ELF advertises `glmManagedSchedule`.
 GrigDesk opens the target session under current permissions and authorizes each
 occurrence through its private Harness connection. The terminal flag
-`deepseek chat -p glm --mode workspace-write --schedule` uses the native timer
+`dsh chat -p glm --mode workspace-write --schedule` uses the native timer
 in the open terminal session.
 
 For Qwen reviews in GrigDesk chats, the ELF advertises `qwenWorkflow`. Foreground `workflow`

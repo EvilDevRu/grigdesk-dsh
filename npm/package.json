@@ -4,13 +4,12 @@
   "description": "DeepSeek Harness CLI for DeepSeek, GLM and Qwen in the terminal",
   "license": "MIT",
   "type": "module",
+  "grigdeskDshProtocol": 2,
   "engines": {
     "node": ">=18.18"
   },
   "bin": {
-    "dsh": "./bin/deepseek.mjs",
-    "deepseek": "./bin/deepseek.mjs",
-    "glm": "./bin/glm.mjs"
+    "dsh": "./bin/dsh.mjs"
   },
   "files": [
     "bin/",

@@ -1,8 +1,8 @@
 /**
- * Каталоги установки по образцу Claude Code: версии ELF лежат в data-home пользователя,
- * а команды — в ~/.local/bin. Переопределения через окружение нужны тестам и GrigDesk.
+ * Каталоги установки по образцу Claude Code: версии ELF лежат в data-home пользователя.
+ * Переопределения через окружение нужны тестам и GrigDesk. Команды терминала создаёт npm по `bin`.
  */
-import { access, constants, readFile, readlink, writeFile } from 'node:fs/promises';
+import { access, constants, lstat, readFile, readlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -26,7 +26,7 @@ export async function recordedDataHome(packageDirectory) {
   const file = path.join(packageDirectory, 'scripts', 'data-home');
   const recorded = (await readFile(file, 'utf8').catch(() => '')).trim();
 
-  return recorded && path.isAbsolute(recorded) ? recorded : null;
+  return recorded && path.isAbsolute(recorded) ? absoluteOverride(recorded, file) : null;
 }
 
 export async function recordDataHome(packageDirectory, home) {
@@ -34,11 +34,44 @@ export async function recordDataHome(packageDirectory, home) {
 }
 
 /**
- * Каталог команд: $GRIGDESK_DEEPSEEK_BIN_DIR, иначе ~/.local/bin.
+ * Прежний postinstall мог создать дополнительные ссылки за пределами npm bin.
+ * Убираем лишь ссылки владельца на снятые входы именно этого глобального пакета.
+ * Пользовательские команды, Qwen Code и новый bin/dsh.mjs не затрагиваются.
  */
-export function commandDirectory(env = process.env) {
-  return absoluteOverride(env.GRIGDESK_DEEPSEEK_BIN_DIR, 'GRIGDESK_DEEPSEEK_BIN_DIR')
-    ?? path.join(os.homedir(), '.local', 'bin');
+export async function removeLegacyLinks(packageDirectory, env = process.env) {
+  const prefix = path.resolve(packageDirectory, '../../../..');
+
+  if (packageDirectory !== path.join(prefix, 'lib/node_modules/@grigdesk/dsh')) {
+    return;
+  }
+
+  const directories = new Set([
+    path.join(prefix, 'bin'), path.join(env.HOME ?? os.homedir(), '.local/bin'),
+  ]);
+
+  if (env.GRIGDESK_DEEPSEEK_BIN_DIR && path.isAbsolute(env.GRIGDESK_DEEPSEEK_BIN_DIR)) {
+    directories.add(env.GRIGDESK_DEEPSEEK_BIN_DIR);
+  }
+
+  for (const directory of directories) {
+    const parent = await lstat(directory).catch(() => null);
+
+    if (!path.isAbsolute(directory) || !parent?.isDirectory() || parent.uid !== process.getuid?.()) {
+      continue;
+    }
+
+    for (const name of ['dsh', 'deepseek', 'glm', 'qwen']) {
+      const file = path.join(directory, name);
+      const entry = name === 'dsh' ? 'deepseek' : name;
+      const expected = path.join(packageDirectory, 'bin', `${entry}.mjs`);
+      const info = await lstat(file).catch(() => null);
+
+      if (info?.isSymbolicLink() && info.uid === parent.uid
+        && path.resolve(directory, await readlink(file)) === expected) {
+        await unlink(file);
+      }
+    }
+  }
 }
 
 export function downloadBase(env = process.env) {
@@ -108,14 +141,18 @@ function xdgDataHome(env) {
   return xdg && path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), '.local', 'share');
 }
 
+/**
+ * Относительные пути зависят от места запуска команды. После нормализации
+ * отсеиваем также пути вида /tmp/.., указывающие на корень диска.
+ */
 function absoluteOverride(value, name) {
   if (value === undefined) {
     return null;
   }
 
-  if (!path.isAbsolute(value) || value === '/') {
+  if (!path.isAbsolute(value) || path.resolve(value) === path.parse(value).root || /[\r\n\0]/u.test(value)) {
     throw new Error(`${name} требует абсолютный путь`);
   }
 
-  return value;
+  return path.resolve(value);
 }

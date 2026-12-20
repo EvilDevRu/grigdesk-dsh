@@ -7,14 +7,14 @@ import test from 'node:test';
 
 import { ESCAPE_TIMEOUT_MS, KeyDecoder, type Key } from '../src/launcher/tui/keys.ts';
 import {
-  append, createScreen, diff, full, render, setInput, type ScreenModel,
+  TICK_MS, append, createScreen, diff, elapsedLabel, full, render, setInput, type ScreenModel,
 } from '../src/launcher/tui/screen.ts';
 import { inline, markdownBlocks } from '../src/launcher/tui/markdown.ts';
 import { cells, clean, pad, wrap, wrapSegments } from '../src/launcher/tui/text.ts';
 
 /** Каждый кадр обязан занимать ровно height строк по width колонок без escape в середине. */
-function assertFrame(model: ScreenModel, width: number, height: number) {
-  const frame = render(model, width, height);
+function assertFrame(model: ScreenModel, width: number, height: number, now?: number) {
+  const frame = render(model, width, height, now);
 
   assert.equal(frame.lines.length, height);
 
@@ -249,6 +249,42 @@ test('композер показывает до пяти строк и подс
   assert.deepEqual(frame.cursor, { row: 14, column: 10 });
   setInput(model, model.input, 7);
   assert.equal(assertFrame(model, 80, 16).cursor?.column, 9);
+});
+
+test('строка активности: spinner и счётчик идут без событий, узкое окно теряет только счётчик', () => {
+  const model = createScreen('Терминальный чат');
+
+  // Строка композера: в широком окне после неё лежит ещё линия поля, в узком — сразу футер.
+  const composer = (width: number, height: number, now?: number) => {
+    const frame = assertFrame(model, width, height, now);
+
+    return frame.lines[frame.lines.length - 2 - Number(width >= 32 && height >= 7)]!;
+  };
+
+  model.editing = false;
+  assert.match(clean(composer(40, 10)), /│ Ожидание…/u);
+  assert.equal(elapsedLabel(-5), '0с');
+  assert.equal(elapsedLabel(59_999), '59с');
+  assert.equal(elapsedLabel(65_000), '1м 5с');
+
+  model.busy = { text: 'Ответ модели…', since: 1000 };
+  assert.match(clean(composer(40, 10, 1000)), /│ ⠋ Ответ модели… +0с/u);
+  assert.match(clean(composer(40, 10, 1000 + TICK_MS)), /│ ⠙ Ответ модели… +0с/u);
+  assert.match(clean(composer(40, 10, 1000 + 12_000)), /│ ⠋ Ответ модели… +12с/u);
+  assert.match(clean(composer(40, 10, 1000 + 65_000)), /│ ⠹ Ответ модели… +1м 5с/u);
+
+  // Смена фазы не перезапускает счётчик: момент начала хода тот же.
+  model.busy.text = 'Выполняет bash…';
+  assert.match(clean(composer(40, 10, 1000 + 2000)), /│ ⠹ Выполняет bash… +2с/u);
+
+  // В узком окне счётчик уходит первым, фаза остаётся.
+  assert.doesNotMatch(clean(composer(20, 10, 1000 + 2000)), /\dс/u);
+  assert.match(clean(composer(20, 10, 1000 + 2000)), /⠹ Выполняет bash…/u);
+  assert.match(clean(composer(24, 10, 1000 + 2000)), /⠹ Выполняет bash… +2с/u);
+
+  // Кадр spinner окрашен акцентом на подложке композера.
+  model.color = true;
+  assert.match(composer(40, 10, 1000 + 2000), /\x1b\[38;2;97;175;239;48;2;36;47;59m⠹\x1b\[0m/u);
 });
 
 test('таблица, цитата и код сохраняют структуру и ширину на разных терминалах', () => {
@@ -557,6 +593,73 @@ test('close с сообщением пишет ошибку в основной 
   assert.ok(!output.includes('потерянный кадр'), 'отложенный кадр после close не рисуется');
 });
 
+test('view: активность тикает сама, смена фазы хранит время, вопрос и close глушат такты', async (t) => {
+  const { createTuiView } = await import('../src/launcher/tui/view.ts');
+  const stdin = new FakeTty();
+  const stdout = new FakeTty();
+  const intervals = t.mock.method(globalThis, 'setInterval');
+  let now = 1000;
+
+  t.mock.method(performance, 'now', () => now);
+  let output = '';
+  const pause = () => new Promise((resolve) => setTimeout(resolve, TICK_MS * 2 + 120));
+
+  stdout.on('data', (chunk: Buffer) => {
+    output += chunk.toString('utf8');
+  });
+
+  const view = createTuiView({
+    stdin: stdin as unknown as NodeJS.ReadStream, stdout: stdout as unknown as NodeJS.WriteStream,
+    signal: new AbortController().signal, onInterrupt: () => {},
+  });
+
+  t.after(() => view.close());
+
+  // Ход начинается после отправки запроса: поле закрывается, строка активности приходит на его место.
+  const pending = view.ask('');
+  stdin.write('задача\r');
+  assert.equal(await pending, 'задача');
+  view.busy('Ответ модели…');
+  await settle();
+  assert.match(clean(output), /[⠋⠙⠹⠸⠼⠴] Ответ модели… +\dс/u);
+
+  // Ни ввода, ни событий ACP: кадр меняется только собственным тактом.
+  let redraw = output.length;
+  now += TICK_MS;
+  await pause();
+  assert.ok(output.length > redraw, 'такт перерисовал строку активности без внешних событий');
+  assert.match(clean(output.slice(redraw)), /[⠙⠹⠸⠼⠴] Ответ модели…/u, 'кадр spinner сменился');
+
+  now = 8000;
+  view.busy('Выполняет bash…');
+  await settle();
+  assert.match(clean(output.slice(redraw)), /[⠋⠙⠹⠸⠼⠴] Выполняет bash… +7с/u);
+
+  redraw = output.length;
+  view.busy(null);
+  await settle();
+  assert.match(clean(output.slice(redraw)), /Ожидание…/u, 'строка активности снята');
+  redraw = output.length;
+  await pause();
+  assert.equal(output.length, redraw, 'после busy(null) тактов больше нет');
+
+  // Вопрос или разрешение занимают поле: строка активности скрыта, такту нечего перерисовывать.
+  view.busy('Ответ модели…');
+  const held = view.ask('');
+  held.catch(() => {});
+  await settle();
+  assert.equal(intervals.mock.callCount(), 2, 'второй ход завёл свой такт');
+  redraw = output.length;
+  await pause();
+  assert.equal(output.length, redraw, 'пока поле занято вводом, такты ничего не пишут');
+
+  // Закрытый экран тактов не заводит: второй интервал создал второй busy, третьего нет.
+  view.close();
+  view.busy('Ответ модели…');
+  await settle();
+  assert.equal(intervals.mock.callCount(), 2);
+});
+
 test('runTerminalChat: ошибка профиля видна в терминале после закрытия TUI, код выхода 1', async () => {
   const { runTerminalChat } = await import('../src/launcher/terminalChat.ts');
   const { parseChatOptions } = await import('../src/launcher/chatProfile.ts');
@@ -673,13 +776,21 @@ test('runTerminalChat: инструмент, разрешение и восст�
         send({ id, result: {} });
       } else if (method === 'session/prompt') {
         prompt = id;
+        update('agent_thought_chunk', {
+          messageId: 'мысль', content: { text: 'Сначала **проверяю**\\nзатем отвечаю.' },
+        });
+        for (const text of [' Целиком тестовый-ключ, части тест', 'овый-', 'ключ.']) {
+          update('agent_thought_chunk', { messageId: 'мысль', content: { text } });
+        }
         update('tool_call', {
           toolCallId: 'a', title: 'bash', rawInput: { command: 'echo **буквально**' }, status: 'pending',
         });
         update('tool_call_update', { toolCallId: 'a', status: 'in_progress' });
-        send({ id: 'permission', method: 'session/request_permission', params: {
+        // Разрешение приходит с задержкой: кадр строки активности
+        // с фазой инструмента должен успеть нарисоваться.
+        setTimeout(() => send({ id: 'permission', method: 'session/request_permission', params: {
           sessionId, toolCall: { toolCallId: 'a' }, options: [{ kind: 'allow_once', optionId: 'once' }],
-        } });
+        } }), 600);
       } else if (id === 'permission') {
         update('agent_message_chunk', { content: { text: '**Ответ**' }, messageId: 'ответ' });
         update('tool_call_update', {
@@ -714,6 +825,9 @@ test('runTerminalChat: инструмент, разрешение и восст�
     await waitFor(/Спроси что угодно/u);
     stdin.write('Тестовая задача\r');
     await waitFor(/Разрешить один раз/u);
+    // Размышление модели попадает в ленту свёрнутым блоком, инструмент называет фазу строки активности.
+    assert.match(clean(output), /│ · Размышление +▸ 2 строки/u);
+    assert.match(clean(output), /[⠋⠙⠹⠸⠼⠴] Выполняет bash… +\dс/u);
     assert.doesNotMatch(clean(output), /Доступна версия/u);
     finishUpdate(Response.json({ name: '@grigdesk/dsh', version: '1.1.0' }));
     await waitFor(/Доступна версия 1\.1\.0/u);
@@ -724,7 +838,22 @@ test('runTerminalChat: инструмент, разрешение и восст�
     assert.match(clean(output), /test-model · high · .* · Тестовая задача/u);
     assert.match(clean(output), /✓ bash  echo \*\*буквально\*\* +▸ 1 строка/u);
     assert.match(clean(output), /▌  Тестовая задача/u);
-    assert.doesNotMatch(clean(output), /скрытая строка|\*\*Ответ\*\*/u);
+    assert.doesNotMatch(clean(output), /скрытая строка|проверяю|\*\*Ответ\*\*/u);
+
+    // Ход завершён: такты строки активности остановлены, экран ждёт ввода.
+    await settle();
+    const finished = output.length;
+
+    await new Promise((resolve) => setTimeout(resolve, TICK_MS * 2 + 120));
+    assert.equal(output.length, finished, 'после хода строка активности не тикает');
+    assert.doesNotMatch(clean(output.slice(finished)), /[⠋⠙⠹⠸⠼⠴]/u);
+    stdin.write('\t');
+    await settle();
+    stdin.write('\r');
+    await waitFor(/Целиком \[ключ скрыт\], части \[ключ скрыт\]/u);
+    assert.doesNotMatch(clean(output), /тестовый-ключ/u);
+    stdin.write('\r\t\t\x1b[6~');
+    await settle();
     stdin.write('/resume сохранённая\r');
     await waitFor(/Сессия продолжена/u);
     await waitFor(/deepseek-flash · high/u);
@@ -734,6 +863,115 @@ test('runTerminalChat: инструмент, разрешение и восст�
     assert.equal(await chat, 0);
   } finally {
     finishUpdate(new Response(null, { status: 503 }));
+    stdin.write('\x03\x03');
+    await chat;
+    process.env = savedEnv;
+    Object.defineProperty(process, 'stdin', savedIn);
+    Object.defineProperty(process, 'stdout', savedOut);
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('runTerminalChat: Ctrl+C → «Отмена…», старый инструмент не мешает', { timeout: 8000 }, async (t) => {
+  const { runTerminalChat } = await import('../src/launcher/terminalChat.ts');
+  const { parseChatOptions } = await import('../src/launcher/chatProfile.ts');
+  const stdin = new FakeTty();
+  const stdout = new FakeTty();
+  const home = await mkdtemp(join(tmpdir(), 'dsh-tui-cancel-'));
+  const savedIn = Object.getOwnPropertyDescriptor(process, 'stdin')!;
+  const savedOut = Object.getOwnPropertyDescriptor(process, 'stdout')!;
+  const savedEnv = process.env;
+  let output = '';
+
+  stdout.columns = 120;
+  stdout.rows = 24;
+  stdout.on('data', (chunk: Buffer) => {
+    output += chunk.toString('utf8');
+  });
+  Object.defineProperty(process, 'stdin', { value: stdin, configurable: true });
+  Object.defineProperty(process, 'stdout', { value: stdout, configurable: true });
+  process.env = {
+    ...savedEnv, DEEPSEEK_API_KEY: 'тестовый-ключ', GRIGDESK_DEEPSEEK_HOME: home, GRIGDESK_DSH_CACHE: home,
+  };
+
+  // Первый ход после отмены не закрывает свой инструмент вовсе — как мост без tool/result.
+  // Второй ход закрывает инструмент с задержкой и держит ответ, чтобы фаза после него нарисовалась.
+  const worker = `
+    import { createInterface } from 'node:readline';
+    const sessionId = 'тест';
+    const send = (message) => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
+    const tool = (sessionUpdate, data) => send({
+      method: 'session/update', params: { sessionId, update: { sessionUpdate, ...data } },
+    });
+    const configOptions = [{ id: 'model', currentValue: 'test-model' }];
+    let turn = 0;
+    let prompt;
+    for await (const line of createInterface({ input: process.stdin })) {
+      const message = JSON.parse(line);
+      const { method, id } = message;
+      if (method === 'initialize') {
+        send({ id, result: { protocolVersion: 1 } });
+      } else if (method === 'session/new') {
+        send({ id, result: { sessionId, configOptions } });
+      } else if (method === 'session/prompt' && ++turn === 1) {
+        prompt = id;
+        tool('tool_call', {
+          toolCallId: 'a', title: 'bash', rawInput: { command: 'sleep 100' }, status: 'in_progress',
+        });
+      } else if (method === 'session/cancel') {
+        setTimeout(() => send({ id: prompt, result: { stopReason: 'cancelled' } }), 300);
+      } else if (method === 'session/prompt') {
+        tool('tool_call', {
+          toolCallId: 'c', title: 'read', rawInput: { path: 'README.md' }, status: 'in_progress',
+        });
+        setTimeout(() => {
+          tool('tool_call_update', {
+            toolCallId: 'c', status: 'completed',
+            content: [{ type: 'content', content: { type: 'text', text: 'ok' } }],
+          });
+          setTimeout(() => {
+            tool('agent_message_chunk', { messageId: 'm2', content: { text: 'Второй ответ' } });
+            send({ id, result: { stopReason: 'end_turn' } });
+          }, 500);
+        }, 300);
+      }
+    }
+  `;
+
+  async function waitFor(pattern: RegExp): Promise<void> {
+    const deadline = performance.now() + 3000;
+
+    while (!pattern.test(clean(output)) && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    assert.match(clean(output), pattern);
+  }
+
+  const options = parseChatOptions(['-p', 'deepseek', '--mode', 'read-only']);
+  const chat = runTerminalChat(options, ['--input-type=module', '--eval', worker, '--']);
+
+  try {
+    await waitFor(/Спроси что угодно/u);
+    stdin.write('Первая задача\r');
+    await waitFor(/[⠋⠙⠹⠸⠼⠴] Выполняет bash… +\dс/u);
+    stdin.write('\x03');
+    await waitFor(/Отмена…/u);
+    await waitFor(/Ход отменён/u);
+    assert.match(clean(output), /│ – bash  sleep 100/u, 'инструмент без результата отмечен отменённым');
+    assert.doesNotMatch(clean(output), /Готово ·/u);
+
+    // Новый ход: фаза называет только свой инструмент и возвращается к модели, а не к отменённому.
+    const second = output.length;
+    stdin.write('Вторая задача\r');
+    await waitFor(/Выполняет read…/u);
+    await waitFor(/Готово · \d+с/u);
+    assert.doesNotMatch(clean(output.slice(second)), /Выполняет bash…/u,
+      'фаза прежнего хода не возвращается');
+    assert.match(clean(output.slice(second)), /│ ✓ read +/u);
+    stdin.write('/exit\r');
+    assert.equal(await chat, 0);
+  } finally {
     stdin.write('\x03\x03');
     await chat;
     process.env = savedEnv;

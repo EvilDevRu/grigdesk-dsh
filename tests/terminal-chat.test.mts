@@ -7,8 +7,14 @@ import test from 'node:test';
 
 import { GLM_ROUTE_KEY_ENV } from '../lib/glm/contract.ts';
 import { openChatAcp } from '../src/launcher/chatAcp.ts';
-import { createChatProfile, parseChatOptions } from '../src/launcher/chatProfile.ts';
-import { resolveChatOption } from '../src/launcher/terminalChat.ts';
+import { chatHelp, createChatProfile, parseChatOptions } from '../src/launcher/chatProfile.ts';
+import { resolveChatOption, toolPhase } from '../src/launcher/terminalChat.ts';
+import type { ToolBlock } from '../src/launcher/tui/screen.ts';
+
+test('справка и ошибка аргументов указывают на команду из npm', () => {
+  assert.match(chatHelp, /  dsh chat \[/u);
+  assert.throws(() => parseChatOptions(['--unknown']), /dsh chat --help/u);
+});
 
 test('старые имена Flash выбирают только доступную модель официального API', () => {
   const flash = { value: '["deepseek-official","deepseek-flash"]', name: 'DeepSeek-V4.1-Flash' };
@@ -33,6 +39,20 @@ test('старые имена Flash выбирают только доступн
 
   assert.equal(resolveChatOption('model', choices, 'deepseek-v4-pro'), pro.value);
   assert.equal(resolveChatOption('model', choices, 'deepseek-flash-1214'), undefined);
+});
+
+test('фаза строки активности называет последний незавершённый инструмент сессии', () => {
+  const block: ToolBlock = { expanded: false, tool: { name: '', command: '', status: '', output: '' } };
+  const call = (title: string, status: string) => ({ block, event: { title, status } });
+  const tracked = new Map([['a', call('bash', 'in_progress')], ['b', call('read', 'pending')]]);
+
+  assert.equal(toolPhase(tracked), 'Выполняет read…');
+  tracked.set('b', call('read', 'completed'));
+  assert.equal(toolPhase(tracked), 'Выполняет bash…', 'параллельный инструмент ещё работает');
+  tracked.set('a', call('bash', 'failed'));
+  assert.equal(toolPhase(tracked), 'Ответ модели…');
+  assert.equal(toolPhase(new Map([['c', call('', 'in_progress')]])), 'Выполняет инструмент…',
+    'имя без заголовка не оставляет пустую фазу');
 });
 
 test('параметры терминального чата выбирают одно подключение, разрешения и рабочую папку', () => {

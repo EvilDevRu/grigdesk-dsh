@@ -8,8 +8,8 @@ import type { UpdateNotice } from '../updateCheck.ts';
 import { KeyDecoder, type Key } from './keys.ts';
 import type { Style } from './palette.ts';
 import {
-  amend, append, caretAt, caretRow, composerPadded, createScreen, diff, inputLines, render, setInput,
-  type ChatStatus, type Frame, type SelectModal, type Tool, type ToolBlock,
+  TICK_MS, amend, append, caretAt, caretRow, composerPadded, createScreen, diff, inputLines, render,
+  setInput, type ChatStatus, type Frame, type SelectModal, type Tool, type ToolBlock,
 } from './screen.ts';
 import { clean, graphemes } from './text.ts';
 
@@ -81,6 +81,7 @@ export function createTuiView(options: {
   let streamingId: string | undefined;
   let modal: Modal | null = null;
   let waiter: InputWaiter | null = null;
+  let ticker: ReturnType<typeof setInterval> | undefined;
   let width = stdout.columns || 80;
   let height = stdout.rows || 24;
   const wasRaw = stdin.isRaw ?? false;
@@ -552,6 +553,39 @@ export function createTuiView(options: {
   }
 
   /**
+   * Строка активности движется собственными тактами: мост ACP присылает текст
+   * и инструменты только после фиксации события, поэтому кадр spinner и счётчик
+   * секунд обязаны обновляться без внешних событий. Повторный непустой вызов
+   * меняет только фазу и сохраняет момент начала хода, ноль останавливает такты.
+   * Закрытый экран тактов не заводит, а пока поле занято вопросом или разрешением,
+   * строка активности скрыта и такту нечего перерисовывать. Момент начала и кадр
+   * считаются монотонными часами, как и итоговая длительность хода.
+   */
+  function setBusy(text: string | null): void {
+    if (closed) {
+      return;
+    }
+
+    if (text === null) {
+      model.busy = null;
+      clearInterval(ticker);
+      ticker = undefined;
+    } else if (model.busy) {
+      model.busy.text = text;
+    } else {
+      model.busy = { text, since: performance.now() };
+      ticker = setInterval(() => {
+        if (!model.editing) {
+          schedule();
+        }
+      }, TICK_MS);
+      ticker.unref();
+    }
+
+    schedule();
+  }
+
+  /**
    * Новый вызов занимает своё место в истории. Дальнейшие обновления
    * меняют только его содержимое и сохраняют состояние разворота.
    */
@@ -579,9 +613,12 @@ export function createTuiView(options: {
 
     closed = true;
     const error = new DOMException('Терминальный чат закрыт', 'AbortError');
+
     takeInput()?.reject(error);
     modal?.reject(error);
     modal = null;
+    clearInterval(ticker);
+    ticker = undefined;
     stdin.off('data', onData);
     decoder.dispose();
     stdout.off('resize', onResize);
@@ -628,10 +665,7 @@ export function createTuiView(options: {
       model.task = text;
       schedule();
     },
-    busy: (text) => {
-      model.busy = text;
-      schedule();
-    },
+    busy: setBusy,
     hint: (text) => {
       model.hint = text;
       schedule();

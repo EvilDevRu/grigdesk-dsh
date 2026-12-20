@@ -56,7 +56,8 @@ export interface ScreenModel {
   task: string;
   toolFocus: ToolBlock | null;
   modal: SelectModal | null;
-  busy: string | null;
+  /** Строка активности на время хода: текст фазы и момент начала, по которому идёт счётчик. */
+  busy: { text: string; since: number } | null;
   color: boolean;
 }
 
@@ -90,6 +91,9 @@ interface HistoryLine extends TableLine {
 }
 
 const actionHint = '↑↓ Выбор   Enter / клик Применить   Esc Назад';
+/** Такт строки активности: spinner сменяет кадр, счётчик секунд обновляется каждый четвёртый такт. */
+export const TICK_MS = 250;
+const spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴'];
 const paddedMinWidth = 32;
 const proseWidth = 104;
 const panelWidth = 112;
@@ -112,6 +116,17 @@ export function createScreen(title = ''): ScreenModel {
     editing: true, hint: '', warning: '', status: null, task: '', toolFocus: null,
     modal: null, busy: null, color: process.env.NO_COLOR === undefined,
   };
+}
+
+/**
+ * Длительность считается по монотонным часам и показывает только целые секунды.
+ * Минуты появляются, когда ход длится достаточно долго.
+ */
+export function elapsedLabel(elapsed: number): string {
+  const seconds = Math.max(0, Math.floor(elapsed / 1000));
+  const minutes = Math.floor(seconds / 60);
+
+  return `${minutes ? `${minutes}м ` : ''}${seconds % 60}с`;
 }
 
 /**
@@ -576,10 +591,32 @@ function headerParts(model: ScreenModel, width: number): Segment[] {
 }
 
 /**
+ * Строка активности заменяет поле на время хода: кадр spinner, фаза и время
+ * с начала хода. Мост ACP присылает текст и инструменты только после фиксации
+ * события сессии, поэтому до первого события эта строка — единственный признак
+ * работы. В узком окне счётчик уходит первым, фаза остаётся.
+ */
+export function activitySegments(busy: ScreenModel['busy'], now: number, width: number): Segment[] {
+  if (!busy) {
+    return [segment('Ожидание…', 'dim')];
+  }
+
+  const elapsed = Math.max(0, now - busy.since);
+  const frame = spinner[Math.floor(elapsed / TICK_MS) % spinner.length]!;
+  const lead = [segment(frame, 'accent'), segment(` ${singleLine(busy.text)}`, 'dim')];
+  const time = segment(elapsedLabel(elapsed), 'dim');
+  const gap = width - lineWidth(lead) - cells(time.text) - 2;
+
+  return gap >= 2 ? [...lead, segment(' '.repeat(gap)), time] : lead;
+}
+
+/**
  * Поле отделяется от истории свободной строкой и занимает до пяти строк
  * черновика. Интервал, отступы и интерактивные зоны рассчитываются в клетках.
+ * Момент `now` передаётся явно, чтобы кадр строки активности был предсказуем;
+ * по умолчанию это монотонные часы, тем же источником датируется начало хода.
  */
-export function render(model: ScreenModel, width: number, height: number): Frame {
+export function render(model: ScreenModel, width: number, height: number, now = performance.now()): Frame {
   const inset = width >= 28 ? 2 : 0;
   const inner = width - inset * 2;
   const row = (parts: Segment[]) => ' '.repeat(inset) + draw(parts, inner, model.color) + ' '.repeat(inset);
@@ -642,10 +679,11 @@ export function render(model: ScreenModel, width: number, height: number): Frame
 
   for (const line of input) {
     const placeholder = model.prompt === '› ' ? 'Спроси что угодно…' : '';
-    const text = model.editing ? line.text : singleLine(model.busy ?? 'Ожидание…');
     const prefix = model.editing && line === composer[0] && width >= 6 ? model.prompt : '';
-    const style = model.editing ? 'normal' : 'dim';
-    const content = [segment(prefix, 'user'), segment(text.slice(prefix.length), style)];
+    // Во время хода поле занято строкой активности: spinner, фаза и время с начала хода.
+    const content = model.editing
+      ? [segment(prefix, 'user'), segment(line.text.slice(prefix.length), 'normal')]
+      : activitySegments(model.busy, now, inner - 4 * Number(padded));
 
     if (model.editing && !model.input) {
       content.push(segment(placeholder, 'dim'));

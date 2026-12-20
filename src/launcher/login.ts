@@ -24,11 +24,11 @@ const targets: readonly Target[] = [
 ];
 
 const SOURCE_LABELS: Record<string, string> = {
-  env: 'окружение терминала', login: 'deepseek login', grigdesk: '.env GrigDesk',
+  env: 'окружение терминала', login: 'dsh login', grigdesk: '.env GrigDesk',
 };
 
 /**
- * `deepseek login` сохраняет ключ в ~/.deepseek/credentials.json (0600) — как
+ * `dsh login` сохраняет ключ в ~/.deepseek/credentials.json (0600) — как
  * `claude login` хранит вход у себя. Ключ не печатается и не попадает в историю
  * оболочки: ввод читается в raw mode посимвольно со звездочками.
  */
@@ -64,7 +64,7 @@ export async function runLogin(args: readonly string[], io: LoginIo): Promise<nu
   }
 
   if (!io.stdin.isTTY) {
-    throw new Error('Для deepseek login откройте интерактивный терминал.');
+    throw new Error('Для dsh login откройте интерактивный терминал.');
   }
 
   io.stdout.write(`\n${target.title} · ${target.hint}\n`);
@@ -147,7 +147,7 @@ async function logout(args: readonly string[], io: LoginIo, file: string): Promi
  */
 async function choose(io: LoginIo): Promise<Target | null | undefined> {
   if (!io.stdin.isTTY) {
-    throw new Error('Для deepseek login откройте интерактивный терминал.');
+    throw new Error('Для dsh login откройте интерактивный терминал.');
   }
 
   io.stdout.write('\nКакое подключение сохранить?\n');

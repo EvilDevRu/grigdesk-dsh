@@ -36,10 +36,10 @@ export interface ChatProfile {
 
 export const chatHelp = `DeepSeek Harness · терминальный чат
 
-  deepseek chat [-p deepseek|glm|qwen] [-C каталог] [-m модель] [--effort уровень]
-                [--mode read-only|workspace-write] [--resume ID | --last]
-                [--glm-mode api|coding-plan] [--qwen-service model-studio|token-plan]
-                [--add-dir каталог ...] [--schedule] [--no-update-check]
+  dsh chat [-p deepseek|glm|qwen] [-C каталог] [-m модель] [--effort уровень]
+           [--mode read-only|workspace-write] [--resume ID | --last]
+           [--glm-mode api|coding-plan] [--qwen-service model-studio|token-plan]
+           [--add-dir каталог ...] [--schedule] [--no-update-check]
 
 Подключения: DEEPSEEK_API_KEY, ZAI_API_KEY / ZAI_CODING_API_KEY, QWEN_API_KEY.
 Qwen: QWEN_BASE_URL задаёт свой адрес, QWEN_MODELS — список моделей через запятую.
@@ -71,7 +71,7 @@ export function parseChatOptions(args: string[], cwd = process.cwd()): ChatOptio
   try {
     ({ values } = parseArgs({ args, options: cliOptions }));
   } catch {
-    throw new Error('Некорректные аргументы чата. Справка доступна через deepseek chat --help.');
+    throw new Error('Некорректные аргументы чата. Справка доступна через dsh chat --help.');
   }
 
   const { provider, mode, resume, model, effort } = values;

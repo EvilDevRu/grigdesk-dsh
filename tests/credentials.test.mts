@@ -126,7 +126,7 @@ test('тариф GrigDesk наследуется только вместе с т
   assert.equal(await applyCredentials({ ...box.env, QWEN_BASE_URL: 'https://example.test' }), undefined);
 });
 
-test('deepseek login --status показывает источник и хвост ключа, но не сам ключ', async (t) => {
+test('dsh login --status показывает источник и хвост ключа, но не сам ключ', async (t) => {
   const box = await sandbox(t, 'DEEPSEEK_API_KEY=grigdesk-deepseek-abcd\n');
   assert.equal(credentialsPath(box.env), box.file);
   assert.equal(await runLogin(['--status'], box.io), 0);

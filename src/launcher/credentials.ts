@@ -5,7 +5,7 @@ import { parseEnv } from 'node:util';
 
 /**
  * Источники ключа терминального чата, от сильного к слабому: окружение терминала,
- * ~/.deepseek/credentials.json (deepseek login), файл настроек GrigDesk (.env папки
+ * ~/.deepseek/credentials.json (dsh login), файл настроек GrigDesk (.env папки
  * данных). GrigDesk называет ключ Qwen DASHSCOPE_API_KEY — алиас учитывается на каждом уровне.
  */
 export type CredentialName = 'DEEPSEEK_API_KEY' | 'ZAI_API_KEY' | 'ZAI_CODING_API_KEY' | 'QWEN_API_KEY';
@@ -17,7 +17,7 @@ export interface Credentials {
 
 export interface CredentialSources {
   env?: NodeJS.ProcessEnv;
-  /** Файл deepseek login; отсутствие файла — пустой источник, а не ошибка. */
+  /** Файл dsh login; отсутствие файла — пустой источник, а не ошибка. */
   file?: string;
   /** .env папки данных GrigDesk: читается только для имён, которых нет сильнее. */
   grigdeskEnv?: string;
@@ -185,7 +185,7 @@ export async function applyCredentials(env: NodeJS.ProcessEnv): Promise<string |
 }
 
 /**
- * Краткое состояние для /status и deepseek login --status: источник и последние
+ * Краткое состояние для /status и dsh login --status: источник и последние
  * четыре символа, которых недостаточно для восстановления ключа.
  */
 export async function describeCredentials(

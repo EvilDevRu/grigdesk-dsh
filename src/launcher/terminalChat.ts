@@ -4,7 +4,7 @@ import { isAbsolute, relative, sep } from 'node:path';
 
 import { openChatAcp, record, type AcpPeer } from './chatAcp.ts';
 import type { Style } from './tui/palette.ts';
-import type { Tool, ToolBlock } from './tui/screen.ts';
+import { elapsedLabel, type Tool, type ToolBlock } from './tui/screen.ts';
 import { clean } from './tui/text.ts';
 import { createTuiView, type TuiView } from './tui/view.ts';
 import {
@@ -22,12 +22,16 @@ interface ConfigChoice {
   choices: Choice[];
 }
 
-interface TrackedTool {
+export interface TrackedTool {
   event: Record<string, unknown>;
   block: ToolBlock;
 }
 
 const abortOutcome = { outcome: { outcome: 'cancelled' } };
+/** Фаза строки активности, пока модель работает вне инструментов. */
+const modelPhase = 'Ответ модели…';
+/** Фаза после Ctrl+C: Harness закрывает ход не сразу, и строка обязана показать, что отмена принята. */
+const cancelPhase = 'Отмена…';
 const flashModel = '["deepseek-official","deepseek-flash"]';
 const legacyFlash = ['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp']
   .map((name) => JSON.stringify(['deepseek-official', name]));
@@ -77,15 +81,26 @@ function toolDisplay(event: Record<string, unknown>, safe: (text: string) => str
   };
 }
 
-/**
- * Время считается по монотонным часам и показывает только целые секунды.
- * Минуты появляются, когда ход длится достаточно долго.
- */
-function turnDuration(elapsed: number): string {
-  const seconds = Math.floor(elapsed / 1000);
-  const minutes = Math.floor(seconds / 60);
+/** Мост закрывает вызов только результатом; отменённые вручную вызовы помечает терминал. */
+function finishedTool(event: Record<string, unknown>): boolean {
+  return event.status === 'completed' || event.status === 'failed' || event.status === 'cancelled';
+}
 
-  return `${minutes ? `${minutes}м ` : ''}${seconds % 60}с`;
+/**
+ * Фаза строки активности называет последний незавершённый инструмент сессии, а пока
+ * таких нет — ожидание модели. Читаются все отслеживаемые вызовы, потому что при
+ * параллельных инструментах завершение одного не останавливает остальные.
+ */
+export function toolPhase(tracked: Map<string, TrackedTool>): string {
+  let title = '';
+
+  for (const { event } of tracked.values()) {
+    if (!finishedTool(event)) {
+      title = typeof event.title === 'string' && event.title.trim() ? event.title.trim() : 'инструмент';
+    }
+  }
+
+  return title ? `Выполняет ${title}…` : modelPhase;
 }
 
 /**
@@ -164,7 +179,7 @@ export async function runTerminalChat(
   options: ChatOptions, launcher: string[], updateTarget?: UpdateTarget,
 ): Promise<number> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    throw new Error('Для deepseek chat откройте интерактивный терминал.');
+    throw new Error('Для dsh chat откройте интерактивный терминал.');
   }
 
   let view: TuiView;
@@ -179,10 +194,12 @@ export async function runTerminalChat(
   let credential = '';
   let failure: string | undefined;
   const tools = new Map<string, Map<string, TrackedTool>>();
+  const thoughts = new Map<string, ToolBlock>();
   const tasks = new Map<string, string>();
 
   // Ключ не должен попасть в транскрипт и в сообщение об ошибке, которое пишет сам терминал.
-  const safe = (value: string) => clean(credential ? value.replaceAll(credential, '[ключ скрыт]') : value);
+  const safe = (value: string) => credential
+    ? clean(value).replaceAll(credential, '[ключ скрыт]') : clean(value);
   const print = (value: string, style?: Style, literal?: boolean) => view.print(safe(value), style, literal);
   const ask = (question: string, signal = stop.signal, style?: Style) =>
     view.ask(question, AbortSignal.any([stop.signal, signal]), style);
@@ -195,6 +212,7 @@ export async function runTerminalChat(
     if (turn && !turn.signal.aborted && peer && sessionId) {
       turn.abort();
       peer.notify('session/cancel', { sessionId });
+      view.busy(cancelPhase);
       timer = setTimeout(() => {
         exitCode = 130;
         stop.abort();
@@ -210,6 +228,21 @@ export async function runTerminalChat(
     exitCode = 143;
     stop.abort();
   };
+
+  /**
+   * Закончившийся ход не ждёт результата инструмента: при отмене или сбое мост может
+   * не прислать tool/result, и вызов навсегда остался бы «в работе» — вечный «◌» в ленте
+   * и ложная фаза в следующем ходе. Такие вызовы помечаются отменёнными; поздний
+   * результат инструмента всё равно перезапишет статус.
+   */
+  function cancelPendingTools(): void {
+    for (const tracked of tools.get(sessionId ?? '')?.values() ?? []) {
+      if (!finishedTool(tracked.event)) {
+        tracked.event = { ...tracked.event, status: 'cancelled' };
+        view.tool(toolDisplay(tracked.event, safe), tracked.block);
+      }
+    }
+  }
   process.on('SIGINT', interrupt);
   process.once('SIGTERM', terminate);
   view = createTuiView({
@@ -311,6 +344,23 @@ export async function runTerminalChat(
             const block = view.tool(toolDisplay(event, safe), previous?.block);
 
             tracked.set(id, { event, block });
+
+            if (turn && !turn.signal.aborted) {
+              view.busy(safe(toolPhase(tracked)));
+            }
+          } else if (update.sessionUpdate === 'agent_thought_chunk' && typeof content.text === 'string'
+            && clean(content.text).trim()) {
+            // Мост присылает размышление одним куском после фиксации сообщения;
+            // потоковый мост дописывает тот же блок по идентификатору сообщения.
+            const key = typeof update.messageId === 'string' ? update.messageId : '';
+            const previous = thoughts.get(key);
+            const block = view.tool({
+              name: 'Размышление', command: '', status: '',
+              // Ключ может пересекать границу двух фрагментов одного сообщения.
+              output: safe((previous?.tool.output ?? '') + content.text),
+            }, previous);
+
+            thoughts.set(key, block);
           } else if (update.sessionUpdate === 'agent_message_chunk' && typeof content.text === 'string') {
             const messageId = typeof update.messageId === 'string' ? update.messageId : undefined;
 
@@ -449,6 +499,7 @@ export async function runTerminalChat(
           if (previous && previous !== id) {
             await client.request('session/close', { sessionId: previous }, 5000);
             tools.delete(previous);
+            thoughts.clear();
           }
 
           view.task(tasks.get(id) ?? '');
@@ -602,7 +653,7 @@ export async function runTerminalChat(
                 }
 
                 view.task(task);
-                view.busy('Ответ модели…');
+                view.busy(modelPhase);
 
                 try {
                   await client.request('session/prompt', {
@@ -610,7 +661,7 @@ export async function runTerminalChat(
                   }, 0);
 
                   if (!turn.signal.aborted) {
-                    view.note(`Готово · ${turnDuration(performance.now() - started)}`);
+                    view.note(`Готово · ${elapsedLabel(performance.now() - started)}`);
                   }
                 } finally {
                   view.busy(null);
@@ -619,6 +670,7 @@ export async function runTerminalChat(
                     print('Ход отменён.', 'warning');
                   }
 
+                  cancelPendingTools();
                   turn.abort();
                   turn = undefined;
                   clearTimeout(timer);
