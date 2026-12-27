@@ -83,6 +83,7 @@ export type DeepSeekRuntimeInfo = Omit<BaseRuntimeInfo, 'capabilities'> & {
     toolPermissions?: boolean;
     qwenWorkflow?: boolean;
     glmNativeGate?: boolean;
+    glmAskBeforeChanges?: boolean;
     glmManagedSchedule?: boolean;
   };
 };
@@ -164,6 +165,11 @@ export function decodeDeepSeekRuntimeInfo(value: unknown): DeepSeekRuntimeInfo {
   if (Object.hasOwn(sourceCapabilities, 'glmNativeGate')) {
     result.capabilities.glmNativeGate = boolean(
       sourceCapabilities.glmNativeGate, 'runtime-info.capabilities.glmNativeGate',
+    );
+  }
+  if (Object.hasOwn(sourceCapabilities, 'glmAskBeforeChanges')) {
+    result.capabilities.glmAskBeforeChanges = boolean(
+      sourceCapabilities.glmAskBeforeChanges, 'runtime-info.capabilities.glmAskBeforeChanges',
     );
   }
   if (Object.hasOwn(sourceCapabilities, 'glmManagedSchedule')) {

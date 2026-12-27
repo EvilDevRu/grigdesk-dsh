@@ -87,3 +87,15 @@ const INTERNAL_TOOLS = new Set([
   'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
 ]);
 const MUTATING_TOOLS = new Set(['bash', 'write', 'edit']);
+
+/**
+ * В GLM набор остальных инструментов определяет его собственная политика.
+ * Для записи и shell используем общую проверку пары sandbox_permissions и justification.
+ */
+export function glmChangePermission(name, args) {
+  if (!MUTATING_TOOLS.has(name)) {
+    return undefined;
+  }
+
+  return decideToolPermission({ mode: 'default', name, args, trusted: true });
+}

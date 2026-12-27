@@ -2,13 +2,35 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { validateToolPermissionPolicy } from '../src/host/toolPermissionGate.mjs';
-import { decideToolPermission } from '../src/host/toolPermissionPolicy.mjs';
+import { decideToolPermission, glmChangePermission } from '../src/host/toolPermissionPolicy.mjs';
 
 const ordinaryPath = {
   inside: true,
   sensitive: false,
   uncertain: false,
 };
+
+test('GLM спрашивает перед каждой записью и командой, расширение прав остаётся штатным', () => {
+  for (const name of ['write', 'edit', 'bash']) {
+    assert.equal(glmChangePermission(name, {})?.kind, 'ask');
+    assert.equal(glmChangePermission(name, {
+      sandbox_permissions: 'danger-full-access',
+      justification: 'Запись в другую папку',
+    })?.kind, 'native');
+
+    for (const args of [
+      { sandbox_permissions: 'workspace-write' },
+      { sandbox_permissions: 'danger-full-access', justification: ' ' },
+      { justification: 'Без режима' },
+    ]) {
+      assert.equal(glmChangePermission(name, args)?.kind, 'deny');
+    }
+  }
+
+  for (const name of ['read', 'grep', 'glob', 'ask_user_question', 'subagent', 'mcp__test__write']) {
+    assert.equal(glmChangePermission(name, {}), undefined);
+  }
+});
 
 test('политика Qwen сохраняет корни при повторной native проверке', () => {
   const cwd = process.cwd();

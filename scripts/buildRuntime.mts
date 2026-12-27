@@ -784,6 +784,7 @@ export async function buildDeepSeekRuntime(options: {
         toolPermissions: true,
         qwenWorkflow: true,
         glmNativeGate: true,
+        glmAskBeforeChanges: true,
         glmManagedSchedule: true,
       },
       ...(llmPiAi ? { llmPiAi } : {}),

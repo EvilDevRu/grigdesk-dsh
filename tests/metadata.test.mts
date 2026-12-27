@@ -56,6 +56,21 @@ test('release сохраняет .exe в имени файла, манифест
     `${manifest.assets[0].sha256}  ${filename}\n`);
 });
 
+test('поддержка режима «Спрашивать» GLM объявляется отдельным флагом', () => {
+  const legacy = runtimeInfoFixture();
+
+  for (const glmAskBeforeChanges of [true, false]) {
+    const value = { ...legacy, capabilities: { ...legacy.capabilities, glmAskBeforeChanges } };
+
+    assert.deepEqual(decodeDeepSeekRuntimeInfo(value), value);
+  }
+
+  assert.throws(() => decodeDeepSeekRuntimeInfo({
+    ...legacy,
+    capabilities: { ...legacy.capabilities, glmAskBeforeChanges: 'true' },
+  }), { code: 'deepseek_metadata_invalid' });
+});
+
 test('capability подтверждения сохраняется без изменения формы старого metadata', () => {
   const legacy = runtimeInfoFixture();
 

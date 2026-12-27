@@ -170,6 +170,13 @@ and reasoning effort from the GLM catalog. A fork inherits its parent's model ro
 In GrigDesk, Harness announces the child session after it accepts the delegated prompt.
 If the launch is rejected, the parent receives the tool failure and can finish its reply.
 
+For GLM chats in GrigDesk, `glmAskBeforeChanges` indicates support for **Ask**.
+GrigDesk sets `askBeforeChanges` for the turn. Harness waits for one approval per
+`write`, `edit` or `bash` call, including repeated commands. File reads and searches
+stay available. Subagents leave changes to the main agent. In **Auto**, the sandbox
+handles ordinary writes and commands. Both modes require approval to expand access
+or use a project MCP tool. Terminal sessions keep their own permission settings.
+
 For GrigDesk-managed GLM schedules, the ELF advertises `glmManagedSchedule`.
 GrigDesk opens the target session under current permissions and authorizes each
 occurrence through its private Harness connection. The terminal flag

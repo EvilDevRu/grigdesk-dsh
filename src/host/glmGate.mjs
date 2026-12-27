@@ -2,6 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync } from 'node:fs';
 
 import { GLM_GATE_REVISION, glmGateHash, parseGlmGateProof } from './glmGateProtocol.mjs';
+import { glmChangePermission } from './toolPermissionPolicy.mjs';
+import { toolPermissionPathFacts } from './toolPermissionPaths.mjs';
 
 export const name = 'grigdesk-glm-gate';
 export const inject = ['tools', 'agents', 'shell', 'sessionProjections', 'approval', 'llm'];
@@ -18,6 +20,12 @@ export async function apply(ctx, config) {
   }
 
   const document = JSON.parse(readFileSync(config.policyFile, 'utf8'));
+  const askBeforeChanges = document.askBeforeChanges === true;
+
+  if (document.askBeforeChanges !== undefined && (!askBeforeChanges || document.consumer !== undefined)) {
+    throw new Error('Некорректная настройка подтверждений чата GLM');
+  }
+
   const projectPrefix = document.projectMcp ? `mcp__${document.projectMcp}__` : '';
   const isProjectTool = (tool) => projectPrefix && tool.startsWith(projectPrefix);
 
@@ -67,7 +75,7 @@ export async function apply(ctx, config) {
 
   const active = new AsyncLocalStorage();
   const proofs = new WeakMap();
-  const projectGrants = new WeakSet();
+  const grants = new WeakMap();
   const lineage = new WeakMap();
   const ready = new WeakSet();
   let fatal = false;
@@ -162,6 +170,50 @@ export async function apply(ctx, config) {
     };
   }
 
+  /**
+   * Расширение прав отдельно спрашивает сам инструмент перед действием.
+   * Передавать ему решение можно только при фактической песочнице рабочей папки.
+   */
+  function approvalFor(exec) {
+    if (isProjectTool(exec.name)) {
+      return { kind: 'ask', reason: 'Вызов проектного MCP' };
+    }
+
+    if (!askBeforeChanges) {
+      return undefined;
+    }
+
+    const change = glmChangePermission(exec.name, exec.arguments);
+
+    if (!change) {
+      return undefined;
+    }
+
+    if (exec.agent.session.header.origin === 'subagent') {
+      return { kind: 'deny', reason: 'В режиме «Спрашивать» изменения выполняет основной агент' };
+    }
+
+    const sandbox = ctx.get('sandboxPolicy')?.resolve({ session: exec.agent.session });
+
+    if (sandbox?.mode !== 'workspace-write') {
+      return { kind: 'deny', reason: 'Песочница не соответствует режиму чата GLM' };
+    }
+
+    return change;
+  }
+
+  /**
+   * За время ответа каталог или файл могут заменить ссылкой.
+   * Сверяем физический путь непосредственно перед запуском штатного инструмента.
+   */
+  function pathFingerprint(exec) {
+    if (exec.name === 'write' || exec.name === 'edit') {
+      return toolPermissionPathFacts(exec.agent.session.header.cwd, exec.arguments.file_path).fingerprint;
+    }
+
+    return undefined;
+  }
+
   ctx.on('tools/pre-execute', async (exec, next) => {
     try {
       if (fatal) {
@@ -204,25 +256,32 @@ export async function apply(ctx, config) {
         return { kind: 'deny', reason: proof.reason };
       }
 
-      if (isProjectTool(exec.name)) {
+      const decision = approvalFor(exec);
+
+      if (decision?.kind === 'deny') {
+        return decision;
+      }
+
+      if (decision?.kind === 'ask') {
         if (!ctx.approval || ctx.agents.get(exec.agent.id) !== exec.agent) {
-          return { kind: 'deny', reason: 'Проектный MCP требует решения человека в основном чате' };
+          return { kind: 'deny', reason: 'Действие требует решения человека в основном чате' };
         }
 
+        const grant = { agent: exec.agent, proof, path: pathFingerprint(exec) };
         const approval = await ctx.approval.request({
           agent: exec.agent,
           toolName: exec.name,
           callId: exec.callId,
-          reason: 'Вызов проектного MCP',
+          reason: decision.reason,
           signal: exec.signal,
         });
 
         if (approval !== 'allowed-once' || exec.signal.aborted) {
-          return { kind: 'deny', reason: 'Вызов проектного MCP не подтверждён' };
+          return { kind: 'deny', reason: 'Действие не подтверждено пользователем' };
         }
 
         parseGlmGateProof(JSON.stringify(proof), bindingOf(exec));
-        projectGrants.add(exec);
+        grants.set(exec, grant);
       }
 
       return next();
@@ -245,8 +304,24 @@ export async function apply(ctx, config) {
 
       parseGlmGateProof(JSON.stringify(proof), bindingOf(exec));
 
-      if (isProjectTool(exec.name) && !projectGrants.has(exec)) {
-        return 'Вызов проектного MCP требует разового подтверждения';
+      const decision = approvalFor(exec);
+      const grant = grants.get(exec);
+
+      grants.delete(exec);
+
+      if (decision?.kind === 'deny') {
+        return decision.reason;
+      }
+
+      if (decision?.kind === 'ask') {
+        if (grant?.proof !== proof || grant.agent !== exec.agent
+          || ctx.agents.get(exec.agent.id) !== exec.agent) {
+          return 'Действие GLM требует разового подтверждения';
+        }
+
+        if (grant.path !== pathFingerprint(exec)) {
+          return 'Путь изменился во время ожидания разрешения';
+        }
       }
 
       return undefined;
@@ -324,6 +399,7 @@ export async function apply(ctx, config) {
       ready.add(agent.session);
       agent.session.append('grigdesk/glm-ready', {
         revision: GLM_GATE_REVISION,
+        ...(askBeforeChanges ? { askBeforeChanges: true } : {}),
         launchId: config.launchId,
         policyHash,
         sessionId: agent.session.id,
