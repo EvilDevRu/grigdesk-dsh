@@ -121,21 +121,31 @@ and access mode. `dsh chat --glm-mode coding-plan` opens GLM, and
 `dsh chat --qwen-service token-plan` opens Qwen. Both flags also accept `--option=value`.
 When DSH reuses GrigDesk's Qwen API key, it also uses the saved API service and region.
 For Qwen, `dsh login --status` shows where the API key came from. A Qwen Code sign-in belongs to that CLI.
-Press Ctrl+C once to close a startup menu or cancel a running turn.
-Scroll through the conversation with the mouse wheel or `PgUp` and `PgDn`.
-Your prompts are marked by a tinted panel with a left rail. Replies render Markdown tables, quotes,
-and fenced code as distinct blocks. Consecutive tool calls stay together, with each call's status
-on the left and its output line count on the right. Click a tool row to show or hide its details.
-You can also select a visible row with `Tab`, toggle it with `Enter`, and return to the composer with `Esc`.
-Use `Alt+Enter` or paste to enter multiple lines. The footer shows the model,
-reasoning effort, working directory, and current prompt. While a turn runs, the composer shows
-a spinner, the current phase, and elapsed time, for example `⠙ Ответ модели… 12с`; until a tool
-returns, the phase names it, for example `Выполняет bash…`. The ACP bridge delivers text, reasoning,
-and tool results only after the session event is committed, so this line is the only motion until
-the first event. Model reasoning appears as a collapsed `Размышление` row with its line count and
-expands like a tool call. While the agent asks for permission or asks a question, the composer
-returns and the turn keeps running. `Ctrl+C` switches the line to `Отмена…` until the harness
-confirms; a tool that never returned is marked cancelled and does not affect later turns.
+GLM supports `dsh chat -p glm --mode ask`. Each `edit`, `write` or `bash` call needs its own
+approval, including repeated commands. The other modes are `workspace-write` (Auto) and `read-only`.
+Use `/mode` between turns to open a new session with a different access mode. Each mode has
+its own session history. `--add-dir` is available with Ask and Auto. `--schedule` requires GLM Auto.
+
+The input stays available while a turn is running. The activity line shows the current phase,
+elapsed time and active tool. The footer shows the model, reasoning effort, folder, access mode
+and current task. Live background commands appear above the input.
+
+| Key | Action |
+|---|---|
+| `Enter` during a turn | Queue a message. The next one runs after the current turn succeeds. |
+| `↑` in an empty input | Edit the latest pending message, or recall history if the queue is empty. |
+| `Esc` in the input or `Ctrl+C` | Cancel the turn. Cancellation or an error pauses the queue. |
+| `Shift+←` or `F4` | Answer a question without losing your draft. Pick an option or type a reply. |
+| `Space` in a multiple-choice question | Toggle a choice. Press `Enter` to submit the selection. |
+| `Tab` then `Enter` | Expand a group, change, reasoning or tool result. `Esc` returns to the input. |
+| `PgUp` and `PgDn` or wheel | Scroll through the transcript or a long request. |
+| `Alt+Enter` | Insert a newline. Paste also preserves line breaks. |
+
+Your prompts appear on a shaded band. Replies support Markdown tables, quotes and fenced code.
+Consecutive successful tool calls collapse into a summary. Click to inspect them individually.
+Failed calls and proposed file changes stay visible. A permission request shows the command
+or file contents. Use the arrow keys to select **Allow once** and confirm with `Enter`.
+The initial selection is **Reject**. `Esc` rejects the action. The draft returns after the decision.
 Set `NO_COLOR=1` to remove colors and text styling.
 Sessions and chat settings are stored in `~/.deepseek/cli/` by default. Use `/model` to change the model
 and `/effort` to set reasoning effort when the model supports it. [Chat setup (Russian)](docs/development.md#терминальный-чат)

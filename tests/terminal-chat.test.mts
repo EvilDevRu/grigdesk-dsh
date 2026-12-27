@@ -64,6 +64,9 @@ test('параметры терминального чата выбирают о
   assert.equal(options.cwd, '/tmp/папка проекта');
   assert.equal(options.mode, 'read-only');
   assert.equal(parseChatOptions(['--no-update-check']).noUpdateCheck, true);
+  assert.equal(parseChatOptions(['--mode=ask']).provider, 'glm');
+  assert.throws(() => parseChatOptions(['-p', 'qwen', '--mode', 'ask']), /только для GLM/u);
+  assert.throws(() => parseChatOptions(['--mode', 'ask', '--qwen-service', 'token-plan']), /GLM/u);
   assert.throws(() => parseChatOptions(['-p', 'deepseek', '--glm-mode', 'api']), /применяется к GLM/u);
   assert.throws(() => parseChatOptions(['--last', '--resume', 'session']), /один способ продолжения/u);
   assert.throws(() => parseChatOptions(['--mode', 'danger-full-access']), /режим доступа/u);
@@ -100,6 +103,18 @@ test('терминальный профиль разделяет ключи и �
   const planArgs = parseChatOptions(['--glm-mode', 'coding-plan']);
   const plan = await createChatProfile(planArgs, 'glm', 'read-only', signal);
   const qwen = await createChatProfile(parseChatOptions(['-p', 'qwen']), 'qwen', 'workspace-write', signal);
+  const askOptions = parseChatOptions(['--mode', 'ask', '--add-dir', root]);
+  const ask = await createChatProfile(askOptions, 'glm', 'ask', signal);
+  const auto = await createChatProfile(askOptions, 'glm', 'workspace-write', signal);
+
+  assert.notEqual(ask.env.DSH_HOME, auto.env.DSH_HOME);
+  assert.equal(ask.env.GRIGDESK_DSH_TERMINAL_ASK, '1');
+  assert.equal(auto.env.GRIGDESK_DSH_TERMINAL_ASK, undefined);
+  assert.equal(api.env.GRIGDESK_DSH_TERMINAL_ASK, undefined);
+  assert.equal(qwen.env.GRIGDESK_DSH_TERMINAL_ASK, undefined);
+  await assert.rejects(createChatProfile(askOptions, 'qwen', 'ask', signal), /только для GLM/u);
+  await assert.rejects(createChatProfile({ ...askOptions, schedule: true }, 'glm', 'ask', signal),
+    /--schedule/u);
 
   assert.equal(api.env[GLM_ROUTE_KEY_ENV], values.ZAI_API_KEY);
   assert.equal(plan.env[GLM_ROUTE_KEY_ENV], values.ZAI_CODING_API_KEY);
@@ -117,6 +132,15 @@ test('терминальный профиль разделяет ключи и �
   const byId = (value: string, id: string) => patches(value).find((entry) => entry.id === id);
   const qwenPatches = patches(patch);
   const permission = byId(patch, 'permission');
+  const askPatch = await readFile(ask.args[3]!, 'utf8');
+
+  assert.equal(byId(askPatch, 'permission')?.config.defaultPreset, 'workspace-write');
+  assert.equal(byId(askPatch, 'sandbox-policy')?.config.mode, 'workspace-write');
+  assert.deepEqual(byId(askPatch, 'sandbox-policy')?.config.additionalWritableRoots, [root]);
+  assert.match(askPatch, /dsh-tool-ask-user/u);
+  assert.match(patch, /dsh-tool-ask-user/u);
+  await ask.cleanup();
+  await auto.cleanup();
 
   assert.equal(permission?.config.defaultPreset, 'workspace-write');
   assert.deepEqual(Object.keys(permission?.config.presets).sort(),

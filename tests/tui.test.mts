@@ -6,6 +6,9 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
 import { ESCAPE_TIMEOUT_MS, KeyDecoder, type Key } from '../src/launcher/tui/keys.ts';
+import { createPanel } from '../src/launcher/tui/interaction.ts';
+import { createTuiView } from '../src/launcher/tui/view.ts';
+import { answerQuestions, permissionPanel, toolDisplay } from '../src/launcher/chatActions.ts';
 import {
   TICK_MS, append, createScreen, diff, elapsedLabel, full, render, setInput, type ScreenModel,
 } from '../src/launcher/tui/screen.ts';
@@ -161,7 +164,7 @@ test('кадр держит поле и навигацию на экране п�
   // Заголовок, разделитель и подсказка на своих местах; текст не потерян.
   // Заголовок на 20 колонок обрезается по границе без выхода за кадр.
   assert.match(clean(frame.lines[0]!), /DSH · DeepSeek/u);
-  assert.match(clean(frame.lines.join('\n')), /▌  привет[\s\S]*ответ модели/u);
+  assert.match(clean(frame.lines.join('\n')), /›  привет[\s\S]*ответ модели/u);
   assert.doesNotMatch(clean(frame.lines.join('\n')), /[╭╮│╰╯]/u);
   assert.equal(frame.cursor?.row, 9);
   assert.equal(frame.cursor?.column, cells('› строка ввода') + 1);
@@ -220,12 +223,12 @@ test('цвет и NO_COLOR сохраняют ту же геометрию ис�
   const frame = assertFrame(model, 100, 13);
   const colored = frame.lines.join('\n');
 
-  assert.match(colored, /\x1b\[38;2;127;218;199;48;2;31;48;51m▌/u);
+  assert.match(colored, /\x1b\[1;38;2;224;229;237;48;2;39;40;43m›/u);
   assert.match(colored, /\x1b\[1;38;2;224;229;237mОтвет/u);
   assert.match(colored, /\x1b\[38;2;203;166;102mls/u);
   assert.match(colored, /\x1b\[4;38;2;97;175;239mссылкой/u);
   assert.match(colored, /\x1b\[38;2;229;192;123m⚠ Разрешение/u);
-  assert.match(colored, /\x1b\[38;2;155;166;182;48;2;36;47;59mСпроси что угодно…/u);
+  assert.match(colored, /\x1b\[38;2;155;166;182;48;2;30;31;34mСпроси что угодно…/u);
 
   model.color = false;
   const plain = assertFrame(model, 100, 13);
@@ -234,8 +237,8 @@ test('цвет и NO_COLOR сохраняют ту же геометрию ис�
   assert.doesNotMatch(picture, /\x1b|\*\*|`|https:/u);
   assert.deepEqual(plain.lines, frame.lines.map(clean));
   assert.deepEqual(plain.cursor, frame.cursor);
-  assert.match(picture, /▌  запрос *\n +\n *Ответ и ls с ссылкой/u);
-  assert.match(picture, /│ › Спроси что угодно… +\n *│/u);
+  assert.match(picture, /›  запрос *\n +\n *•  Ответ и ls с ссылкой/u);
+  assert.match(picture, /› Спроси что угодно… +\n +\n/u);
   assert.match(plain.lines.at(-1)!, /glm · high · ~\/репозиторий · Текущая задача +⚠ Разрешение/u);
 });
 
@@ -284,7 +287,7 @@ test('строка активности: spinner и счётчик идут бе
 
   // Кадр spinner окрашен акцентом на подложке композера.
   model.color = true;
-  assert.match(composer(40, 10, 1000 + 2000), /\x1b\[38;2;97;175;239;48;2;36;47;59m⠹\x1b\[0m/u);
+  assert.match(composer(40, 10, 1000 + 2000), /\x1b\[38;2;97;175;239;48;2;30;31;34m⠹\x1b\[0m/u);
 });
 
 test('таблица, цитата и код сохраняют структуру и ширину на разных терминалах', () => {
@@ -416,7 +419,7 @@ test('view: кадр в alternate screen, выбор стрелками, вво�
   view.print('привет', 'user');
   view.hint('подсказка');
   await settle();
-  assert.match(clean(output), /▌  привет[\s\S]*подсказка/u);
+  assert.match(clean(output), /›  привет[\s\S]*подсказка/u);
 
   // Модальный список: вторая стрелка вниз + Enter выбирает третий пункт.
   const picking = view.pick('Модель', [
@@ -462,7 +465,7 @@ test('view: кадр в alternate screen, выбор стрелками, вво�
   stdin.write('\x1b[<0;8;10M\x1b[<0;8;10mб\x1bOF!\r');
   assert.equal(await edited, 'абв!', 'Delete убирает целый эмодзи, клик и End меняют позицию вставки');
   await settle();
-  assert.match(clean(output), /▌  абв!/u, 'отправленный запрос остаётся виден в истории');
+  assert.match(clean(output), /›  абв!/u, 'отправленный запрос остаётся виден в истории');
   const recalled = view.ask('');
 
   stdin.write('\x1b[A\r');
@@ -831,13 +834,16 @@ test('runTerminalChat: инструмент, разрешение и восст�
     assert.doesNotMatch(clean(output), /Доступна версия/u);
     finishUpdate(Response.json({ name: '@grigdesk/dsh', version: '1.1.0' }));
     await waitFor(/Доступна версия 1\.1\.0/u);
-    assert.match(clean(output), /"command": "echo \*\*буквально\*\*"/u);
-    assert.match(clean(output), /⚠ Требуется разрешение/u);
-    stdin.write('да\r');
+    assert.match(clean(output), /\$ echo \*\*буквально\*\*/u);
+    assert.match(clean(output), /⚠ Выполнить команду\?/u);
+    assert.match(clean(output), /› 2\. Отклонить/u);
+    stdin.write('\x1b[A');
+    await waitFor(/› 1\. Разрешить один раз/u);
+    stdin.write('\r');
     await waitFor(/Готово · \d+с/u);
     assert.match(clean(output), /test-model · high · .* · Тестовая задача/u);
     assert.match(clean(output), /✓ bash  echo \*\*буквально\*\* +▸ 1 строка/u);
-    assert.match(clean(output), /▌  Тестовая задача/u);
+    assert.match(clean(output), /›  Тестовая задача/u);
     assert.doesNotMatch(clean(output), /скрытая строка|проверяю|\*\*Ответ\*\*/u);
 
     // Ход завершён: такты строки активности остановлены, экран ждёт ввода.
@@ -857,7 +863,7 @@ test('runTerminalChat: инструмент, разрешение и восст�
     stdin.write('/resume сохранённая\r');
     await waitFor(/Сессия продолжена/u);
     await waitFor(/deepseek-flash · high/u);
-    assert.match(clean(output), /▌  Сохранённый запрос \*\*как есть\*\*/u);
+    assert.match(clean(output), /›  Сохранённый запрос \*\*как есть\*\*/u);
     assert.doesNotMatch(clean(output), /Вы ›/u);
     stdin.write('/exit\r');
     assert.equal(await chat, 0);
@@ -978,5 +984,171 @@ test('runTerminalChat: Ctrl+C → «Отмена…», старый инстру
     Object.defineProperty(process, 'stdin', savedIn);
     Object.defineProperty(process, 'stdout', savedOut);
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Контроллер видит настоящий поток символов. Смотрим только последний нарисованный
+ * фрагмент, чтобы восстановление черновика не доказывалось старым кадром.
+ */
+function interactiveTurn() {
+  const stdin = new FakeTty();
+  const stdout = new FakeTty();
+  const controller = new AbortController();
+  const { signal } = controller;
+  let output = '';
+
+  stdout.rows = 26;
+  stdout.on('data', (part) => {
+    output += part;
+  });
+  const view = createTuiView({
+    stdin: stdin as unknown as NodeJS.ReadStream, stdout: stdout as unknown as NodeJS.WriteStream,
+    signal: new AbortController().signal, onInterrupt: () => controller.abort(),
+  });
+  view.status({ model: 'glm', directory: '~/app', access: 'Спрашивать' });
+  view.startTurn();
+  view.busy('Ответ модели…');
+  const press = async (keys = '') => {
+    output = '';
+    if (keys) {
+      stdin.write(keys);
+    }
+    await settle();
+    return clean(output);
+  };
+
+  return { view, signal, press };
+}
+
+test('очередь идёт по порядку, прерванный ход не отправляет её, черновик остаётся', async (t) => {
+  const { view, signal, press } = interactiveTurn();
+
+  t.after(() => view.close());
+  const first = await press();
+  assert.match(first, /Ответ модели…[\s\S]*Добавьте сообщение в очередь/u);
+  assert.match(first, /Спрашивать[\s\S]*Enter в очередь/u);
+  assert.match(await press('раз\rдва\rтри\r'), /В очереди 3  ›  три/u);
+  assert.match(await press('\x1b[A'), /В очереди 2  ›  два[\s\S]*› три/u);
+  view.endTurn(true);
+  assert.equal(await view.ask(''), 'раз');
+  view.startTurn();
+  view.busy('Ответ модели…');
+  await press();
+  await press('\x1b');
+  await new Promise((resolve) => setTimeout(resolve, ESCAPE_TIMEOUT_MS + 30));
+  assert.equal(signal.aborted, true);
+  view.endTurn(false);
+  const next = view.ask('');
+
+  assert.match(await press(), /На паузе 1/u);
+  await press('\r');
+  assert.equal(await next, 'три');
+  const queued = view.ask('');
+
+  await press('\x1b[A!\r');
+  assert.equal(await queued, 'два!');
+});
+
+test('вопросы с выбором, собственный ответ и разрешение не отбирают черновик', async (t) => {
+  const { view, signal, press } = interactiveTurn();
+
+  t.after(() => view.close());
+  await press('черновик\x1b[D');
+  const questions = answerQuestions(view, [
+    {
+      id: 'a', question: 'Где?', multiSelect: true,
+      options: [{ label: 'Дома' }, { label: 'В офисе' }],
+    },
+    { id: 'b', question: 'Когда?' },
+  ], signal, clean);
+
+  assert.match(await press(), /Вопрос ждёт ответа/u);
+  await press('\x1b[1;2D \x1b[B \r');
+  assert.match(await press('\x1bOS\r'), /Свой ответ…/u);
+  const reply = await press('Завтра\r');
+
+  assert.deepEqual((await questions).answers, [
+    { id: 'a', selected: ['Дома', 'В офисе'] },
+    { id: 'b', selected: [], custom: 'Завтра' },
+  ]);
+  assert.match(reply, /↪ Когда\?[\s\S]*Завтра/u);
+
+  const spec = permissionPanel({ title: 'bash', rawInput: { command: 'pwd' } }, '/app', clean);
+  const denied = view.interact(spec, signal);
+  const first = await press();
+
+  assert.match(first, /Выполнить команду\?[\s\S]*\$ pwd[\s\S]*› 2. Отклонить/u);
+  assert.match(first, /Черновик  черновик/u);
+  await press('\x1b[200~1\x1b[201~\r');
+  assert.deepEqual(await denied, { selected: [1] });
+
+  const granted = view.interact(spec, signal);
+
+  await press('1\r');
+  assert.match(await press('\x1b[A\r'), /› 1\. Разрешить один раз/u);
+  await press('\r');
+  assert.deepEqual(await granted, { selected: [0] });
+  assert.match(await press('!'), /чернови!к/u);
+});
+
+test('группа раскрывается отдельно от вывода, правка и ошибка остаются на виду', async (t) => {
+  const { view, press } = interactiveTurn();
+
+  t.after(() => view.close());
+  for (const name of ['read', 'read', 'bash']) {
+    view.tool({ name, command: 'детали', status: 'completed', output: 'результат' });
+  }
+  view.tool(toolDisplay({
+    title: 'edit', status: 'completed',
+    rawInput: { file_path: 'app.ts', old_string: 'до', new_string: 'раз\nдва' },
+  }, clean));
+  view.tool({ name: 'bash', command: 'ошибка', status: 'failed', output: 'сбой' });
+  view.jobs(['task-one', 'task-two']);
+  const collapsed = await press();
+
+  assert.match(collapsed, /▸ 2 чтения · 1 команда/u);
+  assert.match(collapsed, /app\.ts  \+2 −1/u);
+  assert.match(collapsed, /✗ bash  ошибка/u);
+  assert.match(collapsed, /В фоне 2  ·  task-two/u);
+  assert.doesNotMatch(collapsed, /детали|результат/u);
+  assert.match(await press('\t\r'), /✓ read  детали/u);
+  assert.match(await press('\t\r'), /результат/u);
+  assert.match(await press('\t\t\t\r'), /− до[\s\S]*\+ раз[\s\S]*\+ два/u);
+});
+
+test('разрешение на длинную правку и уточнение сохраняют размеры даже в узком окне', () => {
+  const model = createScreen('Чат');
+  model.running = true;
+  model.busy = { since: 0, text: 'Работа', detail: 'пример' };
+  model.queue = ['очередь'];
+  model.status = { model: 'glm', directory: '/app', access: 'Спрашивать' };
+  setInput(model, '日本\nтекст');
+  const edit = permissionPanel({
+    title: 'edit', rawInput: {
+      file_path: 'app.ts', old_string: 'старое', new_string: 'новое\n'.repeat(90), replace_all: true,
+      sandbox_permissions: 'danger-full-access', justification: 'причина',
+    },
+  }, '/app', clean);
+
+  model.panel = createPanel(edit);
+  const frame = assertFrame(model, 72, 18);
+  const text = clean(frame.lines.join('\n'));
+
+  assert.match(text, /Расширение прав.*все совпадения/u);
+  assert.match(text, /причина/u);
+  assert.match(text, /PgUp\/PgDn/u);
+  assert.ok(frame.panel!.max > 0);
+  assert.equal(frame.cursor, null);
+
+  const question = createPanel({ kind: 'question', title: 'Где?', options: ['Тут'] });
+
+  for (const panel of [model.panel, question, null]) {
+    model.panel = panel;
+    for (const width of [1, 8, 24, 34, 64, 101]) {
+      for (const height of [1, 2, 4, 7, 9, 12, 24]) {
+        assertFrame(model, width, height);
+      }
+    }
   }
 });

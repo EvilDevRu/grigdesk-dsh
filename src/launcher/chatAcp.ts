@@ -32,6 +32,7 @@ export function openChatAcp(options: {
   approve(params: RecordValue): Promise<RecordValue>;
   question?(params: RecordValue): Promise<RecordValue>;
   child?(params: RecordValue): void;
+  job?(params: RecordValue): void;
 }): AcpPeer {
   const child = spawn(options.command, options.args, { cwd: options.cwd, env: options.env });
   const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -110,6 +111,8 @@ export function openChatAcp(options: {
       });
     } else if (message.method === '_grigdesk/terminal/child' && message.id === undefined) {
       options.child?.(record(message.params));
+    } else if (message.method === '_grigdesk/terminal/job' && message.id === undefined) {
+      options.job?.(record(message.params));
     } else if (typeof message.method === 'string' && message.id !== undefined) {
       send({ id: message.id, error: { code: -32601, message: 'Метод ACP не поддерживается.' } });
     } else if (typeof message.id === 'number') {

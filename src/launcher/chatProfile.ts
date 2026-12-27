@@ -8,7 +8,7 @@ import { buildGlmRoute, GLM_ROUTE_KEY_ENV, selectGlmServiceKey } from '../../lib
 import { workerEnvironment } from './worker.ts';
 
 export type ChatProvider = 'deepseek' | 'glm' | 'qwen';
-export type ChatMode = 'read-only' | 'workspace-write';
+export type ChatMode = 'read-only' | 'workspace-write' | 'ask';
 
 export interface ChatOptions {
   help: boolean;
@@ -37,14 +37,18 @@ export interface ChatProfile {
 export const chatHelp = `DeepSeek Harness · терминальный чат
 
   dsh chat [-p deepseek|glm|qwen] [-C каталог] [-m модель] [--effort уровень]
-           [--mode read-only|workspace-write] [--resume ID | --last]
+           [--mode read-only|workspace-write|ask] [--resume ID | --last]
            [--glm-mode api|coding-plan] [--qwen-service model-studio|token-plan]
            [--add-dir каталог ...] [--schedule] [--no-update-check]
 
 Подключения: DEEPSEEK_API_KEY, ZAI_API_KEY / ZAI_CODING_API_KEY, QWEN_API_KEY.
 Qwen: QWEN_BASE_URL задаёт свой адрес, QWEN_MODELS — список моделей через запятую.
 При запуске проверяется стабильный выпуск. --no-update-check отключает проверку.
-Команды чата: /model, /effort, /resume, /status, /help, /exit.`;
+GLM: --mode ask запрашивает разрешение на каждую правку и команду.
+Команды чата: /model, /effort, /mode, /resume, /status, /help, /exit.
+Enter во время работы ставит сообщение в очередь. ↑ возвращает его для правки.
+Esc останавливает ход. Shift+← или F4 открывает вопрос. Tab и Enter раскрывают действия.
+Alt+Enter переносит строку. PgUp и PgDn листают историю или подробности запроса.`;
 
 /**
  * Разбираем только аргументы терминального подрежима. Флаги штатного launcher
@@ -82,8 +86,12 @@ export function parseChatOptions(args: string[], cwd = process.cwd()): ChatOptio
     throw new Error('Выберите поставщика модели: deepseek, glm или qwen.');
   }
 
-  if (mode !== undefined && mode !== 'read-only' && mode !== 'workspace-write') {
-    throw new Error('Выберите режим доступа: read-only или workspace-write.');
+  if (mode !== undefined && mode !== 'read-only' && mode !== 'workspace-write' && mode !== 'ask') {
+    throw new Error('Выберите режим доступа: read-only, workspace-write или ask для GLM.');
+  }
+
+  if (mode === 'ask' && (provider && provider !== 'glm' || qwenService)) {
+    throw new Error('--mode ask доступен только для GLM.');
   }
 
   if (glmMode !== undefined && (glmMode !== 'api' && glmMode !== 'coding-plan'
@@ -110,7 +118,7 @@ export function parseChatOptions(args: string[], cwd = process.cwd()): ChatOptio
 
   return {
     help: values.help ?? false,
-    provider: provider ?? (glmMode ? 'glm' : qwenService ? 'qwen' : undefined),
+    provider: provider ?? (glmMode || mode === 'ask' ? 'glm' : qwenService ? 'qwen' : undefined),
     mode, resume, model, effort, glmMode, qwenService,
     writableRoots: values['add-dir']?.map((directory) => path.resolve(cwd, values.cd ?? '.', directory)),
     schedule: values.schedule,
@@ -262,8 +270,8 @@ async function terminalWritableRoots(options: ChatOptions, mode: ChatMode): Prom
   if (!options.writableRoots?.length) {
     return [];
   }
-  if (mode !== 'workspace-write') {
-    throw new Error('--add-dir требует режим workspace-write.');
+  if (mode === 'read-only') {
+    throw new Error('--add-dir требует режим workspace-write или ask.');
   }
 
   const home = await realpath(os.homedir());
@@ -311,10 +319,9 @@ function glmChatRows(env: NodeJS.ProcessEnv, mode: ChatMode, schedule: boolean):
         grigdeskBackground: true,
       },
     })),
-    ...(mode === 'read-only' ? [{ id: 'tool-workflow', disabled: true }] : []),
+    ...(mode !== 'workspace-write' ? [{ id: 'tool-workflow', disabled: true }] : []),
     { insert: [
       { id: 'present', name: '@deepseek-ai/dsh-tool-present' },
-      { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },
       ...(mode === 'workspace-write' ? [{
         id: 'tool-ralph', name: '@deepseek-ai/dsh-tool-ralph', config: { maxRounds: 16 },
       }] : []),
@@ -337,6 +344,11 @@ export async function createChatProfile(
   mode: ChatMode,
   signal: AbortSignal,
 ): Promise<ChatProfile> {
+  if (mode === 'ask' && provider !== 'glm') {
+    throw new Error('--mode ask доступен только для GLM.');
+  }
+
+  const sandbox = mode === 'ask' ? 'workspace-write' : mode;
   const writableRoots = await terminalWritableRoots(options, mode);
   const schedule = options.schedule === true;
 
@@ -345,7 +357,10 @@ export async function createChatProfile(
   }
 
   const patches: unknown[] = [
-    { id: 'sandbox-policy', config: { mode, workspaceRoot: options.cwd, additionalWritableRoots: writableRoots } },
+    { insert: [{ id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' }] },
+    { id: 'sandbox-policy', config: {
+      mode: sandbox, workspaceRoot: options.cwd, additionalWritableRoots: writableRoots,
+    } },
     { id: 'approval', config: { policy: 'ask' } },
     { id: 'permission', config: {
       presets: {
@@ -353,7 +368,7 @@ export async function createChatProfile(
         'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
         'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
       },
-      defaultPreset: mode,
+      defaultPreset: sandbox,
     } },
   ];
   const ambient = [
@@ -363,6 +378,7 @@ export async function createChatProfile(
   ];
   const env = workerEnvironment(Object.fromEntries(ambient.map((name) => [name, process.env[name]])));
   env.DSH_TELEMETRY_DISABLED = '1';
+  env.GRIGDESK_DSH_TERMINAL_CHAT = provider === 'glm' ? '1' : provider;
   let route: string = provider;
   let credential: string;
 
@@ -390,7 +406,11 @@ export async function createChatProfile(
       }
 
       env[GLM_ROUTE_KEY_ENV] = credential;
-      env.GRIGDESK_DSH_TERMINAL_CHAT = '1';
+
+      if (mode === 'ask') {
+        env.GRIGDESK_DSH_TERMINAL_ASK = '1';
+      }
+
       id = 'zai';
       route = `glm-${access}`;
       model = 'glm-5.3-flash';
@@ -445,9 +465,10 @@ export async function createChatProfile(
     throw new Error('GRIGDESK_DEEPSEEK_HOME требует абсолютный путь.');
   }
 
+  const scheduleRoot = schedule ? await realpath(options.cwd) : null;
   const scope = writableRoots.length || schedule
-    ? createHash('sha256').update(JSON.stringify([schedule ? await realpath(options.cwd) : null, writableRoots]))
-      .digest('hex').slice(0, 16) : undefined;
+    ? createHash('sha256').update(JSON.stringify([scheduleRoot, writableRoots])).digest('hex').slice(0, 16)
+    : undefined;
   const home = path.join(root, 'cli', route, mode, ...scope ? [scope] : []);
   env.DSH_HOME = home;
   await mkdir(home, { recursive: true, mode: 0o700 });

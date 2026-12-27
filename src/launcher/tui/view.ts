@@ -5,6 +5,7 @@
 import type { ReadStream, WriteStream } from 'node:tty';
 
 import type { UpdateNotice } from '../updateCheck.ts';
+import { createPanel, type Decision, type Interaction, type Panel } from './interaction.ts';
 import { KeyDecoder, type Key } from './keys.ts';
 import type { Style } from './palette.ts';
 import {
@@ -25,7 +26,11 @@ export interface TuiView {
   tool(tool: Tool, block?: ToolBlock): ToolBlock;
   status(value: ChatStatus): void;
   task(text: string): void;
-  busy(text: string | null): void;
+  jobs(commands: string[]): void;
+  busy(text: string | null, detail?: string): void;
+  startTurn(): void;
+  endTurn(completed: boolean): void;
+  interact(spec: Interaction, signal: AbortSignal): Promise<Decision>;
   hint(text: string): void;
   updateNotice(notice: UpdateNotice | null): void;
   ask(prompt: string, signal?: AbortSignal, style?: Style): Promise<string>;
@@ -51,6 +56,11 @@ interface Modal extends Waiter<string | undefined> {
 interface InputWaiter extends Waiter<string> {
   prompt: string;
   signal?: AbortSignal;
+}
+
+interface PanelWaiter extends Waiter<Decision> {
+  signal: AbortSignal;
+  saved?: { input: string; caret: number; history: number };
 }
 
 /**
@@ -81,6 +91,9 @@ export function createTuiView(options: {
   let streamingId: string | undefined;
   let modal: Modal | null = null;
   let waiter: InputWaiter | null = null;
+  let decision: PanelWaiter | null = null;
+  let drawnPanel: Panel | null = null;
+  let drawnChoice = -1;
   let ticker: ReturnType<typeof setInterval> | undefined;
   let width = stdout.columns || 80;
   let height = stdout.rows || 24;
@@ -127,6 +140,8 @@ export function createTuiView(options: {
         stdout.write(diff(frame?.lines ?? null, next));
         frame = next;
         drawnModal = modal;
+        drawnPanel = model.panel;
+        drawnChoice = model.panel?.selected ?? -1;
       }
     });
   }
@@ -164,9 +179,8 @@ export function createTuiView(options: {
   }
 
   /**
-   * Модальный список получает навигацию раньше истории. Клавиши редактирования
-   * действуют только при видимом поле, поэтому ввод во время хода не отвечает
-   * на ещё не показанный запрос разрешения.
+   * Панель вопроса и меню получают навигацию раньше истории. Ввод черновика
+   * и подтверждение действий никогда не обрабатывают одно нажатие совместно.
    */
   function handle(key: Key): void {
     if (key.kind === 'ctrl' && (key.key === 'c' || key.key === 'd' && !model.input && !modal)) {
@@ -181,6 +195,10 @@ export function createTuiView(options: {
       return;
     }
 
+    if (model.panel && panelKey(model.panel, key)) {
+      return;
+    }
+
     if (key.kind === 'pageUp' || key.kind === 'pageDown') {
       scroll((key.kind === 'pageUp' ? -1 : 1) * (frame?.history.page || 1));
 
@@ -192,7 +210,9 @@ export function createTuiView(options: {
         scroll(key.action === 'up' ? -3 : 3);
       } else if (drawnModal === null && toggleTool(key)) {
         return;
-      } else if (waiter && drawnModal === null && frame?.input) {
+      } else if (!model.panel && key.row === frame?.queueRow) {
+        editQueued();
+      } else if ((waiter || model.running) && drawnModal === null && frame?.input) {
         const row = frame.input.lines[key.row - frame.input.row];
 
         if (row && key.column <= width) {
@@ -225,7 +245,12 @@ export function createTuiView(options: {
       }
     }
 
-    if (waiter) {
+    if (model.running && key.kind === 'ctrl' && key.key === 'escape') {
+      options.onInterrupt();
+      return;
+    }
+
+    if (waiter || model.running) {
       inputKey(key);
     }
   }
@@ -267,6 +292,189 @@ export function createTuiView(options: {
 
       model.scroll = top === max ? null : top;
     }
+  }
+
+  /**
+   * Стрелка возвращает последнее ожидающее сообщение в пустое поле. Начатый
+   * черновик и собственный ответ на вопрос при этом не перезаписываются.
+   */
+  function editQueued(): boolean {
+    if (model.input || !model.queue.length || model.panel?.focus === 'custom') {
+      return false;
+    }
+
+    setInput(model, model.queue.pop()!);
+    model.paused &&= model.queue.length > 0;
+    historyIndex = -1;
+    return true;
+  }
+
+  /**
+   * При открытии вопроса сохраняется обычный редактор. Для собственного
+   * ответа временно меняем только его содержимое и позицию курсора.
+   */
+  function interact(spec: Interaction, signal: AbortSignal): Promise<Decision> {
+    if (closed || signal.aborted || decision || !model.running) {
+      return Promise.reject(new DOMException('Ответ отменён', 'AbortError'));
+    }
+
+    model.panel = createPanel(spec);
+    model.toolFocus = null;
+    model.scroll = null;
+    return new Promise((resolve, reject) => {
+      decision = { resolve, reject, signal };
+      signal.addEventListener('abort', onPanelAbort, { once: true });
+      schedule();
+    });
+  }
+
+  /**
+   * Черновик хранит индекс истории и положение курсора. Переход туда и обратно
+   * не превращает выбранный запрос из истории в новый отправленный запрос.
+   */
+  function restoreDraft(): void {
+    if (decision?.saved) {
+      setInput(model, decision.saved.input, decision.saved.caret);
+      historyIndex = decision.saved.history;
+      decision.saved = undefined;
+    }
+  }
+
+  /**
+   * Ответ и отмена снимают одну и ту же подписку. Старая клавиша или abort
+   * завершённого хода уже не смогут повлиять на следующий запрос.
+   */
+  function finishPanel(answer?: Decision): void {
+    const active = decision;
+
+    if (!active) {
+      return;
+    }
+
+    active.signal.removeEventListener('abort', onPanelAbort);
+    restoreDraft();
+    model.panel = null;
+    decision = null;
+    if (answer) {
+      active.resolve(answer);
+    } else {
+      active.reject(new DOMException('Ответ отменён', 'AbortError'));
+    }
+    schedule();
+  }
+
+  function onPanelAbort(): void {
+    finishPanel();
+  }
+
+  /**
+   * Нельзя принять разрешение через вставку, цифру или Enter, прилетевший
+   * до показа кнопки. Подтверждение сверяется с последним видимым кадром.
+   */
+  function selectAnswer(panel: Panel): void {
+    const index = panel.selected;
+
+    if (panel.kind === 'permission') {
+      const area = frame?.panel;
+      if (index === 0 && (drawnChoice !== index || !area?.indices.includes(index)
+        || area.indices.every((value) => value !== undefined))) {
+        return;
+      }
+
+      finishPanel({ selected: [index] });
+    } else if (index === panel.options.length - 1 && decision) {
+      decision.saved = { input: model.input, caret: model.caret, history: historyIndex };
+      setInput(model, '');
+      historyIndex = -1;
+      panel.focus = 'custom';
+    } else {
+      const selected = panel.checked.size ? [...panel.checked] : [index];
+
+      finishPanel({ selected });
+    }
+  }
+
+  /**
+   * Обычный набор продолжается под ожидающим вопросом. Shift+← или клик
+   * переводит фокус на ответ, Esc возвращает его черновику без отправки.
+   */
+  function panelKey(panel: Panel, key: Key): boolean {
+    if (drawnPanel !== panel) {
+      return panel.kind === 'permission';
+    }
+
+    const area = frame?.panel;
+    const escape = key.kind === 'ctrl' && key.key === 'escape';
+    const wheel = key.kind === 'pointer' && key.action !== 'press';
+
+    if (area?.max && (key.kind === 'pageUp' || key.kind === 'pageDown' || wheel)) {
+      const delta = wheel ? key.action === 'up' ? -3 : 3
+        : key.kind === 'pageUp' ? -area.page : area.page;
+
+      panel.scroll = Math.max(0, Math.min(area.max, area.top + delta));
+      return true;
+    }
+
+    if (panel.focus === 'custom') {
+      if (escape) {
+        restoreDraft();
+        panel.focus = 'options';
+      } else if (key.kind === 'enter' && model.input.trim()) {
+        finishPanel({ selected: [...panel.checked], custom: model.input.trim() });
+      } else if (key.kind !== 'enter') {
+        inputKey(key);
+      }
+
+      return true;
+    }
+
+    if (area && key.kind === 'pointer' && key.action === 'press') {
+      const row = key.row - area.row;
+
+      if (row >= 0 && row < area.indices.length) {
+        panel.focus = 'options';
+        model.toolFocus = null;
+        panel.selected = area.indices[row] ?? panel.selected;
+        return true;
+      }
+    }
+
+    if (panel.focus === 'draft') {
+      if (key.kind !== 'answer') {
+        return false;
+      }
+      model.toolFocus = null;
+      panel.focus = 'options';
+      panel.scroll = null;
+      return true;
+    }
+
+    const count = panel.options.length;
+    const index = panel.selected;
+
+    if (escape) {
+      if (panel.kind === 'permission') {
+        finishPanel({ selected: [1] });
+      } else {
+        panel.focus = 'draft';
+      }
+    } else if (key.kind === 'enter') {
+      selectAnswer(panel);
+    } else if (key.kind === 'up' || key.kind === 'down') {
+      panel.selected = (index + (key.kind === 'up' ? -1 : 1) + count) % count;
+      panel.scroll = null;
+    } else if (panel.kind === 'question' && key.kind === 'text') {
+      if (panel.multiple && key.value === ' ' && index < count - 1) {
+        if (!panel.checked.delete(index)) {
+          panel.checked.add(index);
+        }
+      } else if (/^[1-9]$/u.test(key.value) && Number(key.value) <= count) {
+        panel.selected = Number(key.value) - 1;
+        panel.scroll = null;
+      }
+    }
+
+    return true;
   }
 
   /**
@@ -360,6 +568,10 @@ export function createTuiView(options: {
    * обычном вводе они открывают историю отправленных запросов.
    */
   function vertical(direction: -1 | 1): void {
+    if (direction === -1 && editQueued()) {
+      return;
+    }
+
     const lines = inputLines(model, width, composerPadded(width, height));
     const index = caretRow(lines, model.caret);
     const target = lines[index + direction];
@@ -373,7 +585,8 @@ export function createTuiView(options: {
       const limit = nextRow?.start === last ? Math.max(target.start, last - 1) : last;
 
       model.caret = Math.min(caretAt(target, column), limit);
-    } else if (!waiter?.prompt && history.length && (historyIndex !== -1 || !model.input && direction < 0)) {
+    } else if (!waiter?.prompt && model.panel?.focus !== 'custom'
+      && history.length && (historyIndex !== -1 || !model.input && direction < 0)) {
       const from = historyIndex === -1 ? history.length : historyIndex;
       const next = Math.max(0, Math.min(history.length, from + direction));
 
@@ -386,6 +599,10 @@ export function createTuiView(options: {
    * Стрелки, Home/End и Delete работают в середине строки и на составных символах.
    */
   function inputKey(key: Key): void {
+    if (model.running) {
+      model.hint = '';
+    }
+
     const at = model.caret;
     const length = graphemes(model.input).length;
 
@@ -471,6 +688,23 @@ export function createTuiView(options: {
    */
   function submit(): void {
     const value = model.input.trim();
+
+    if (model.running) {
+      if (value === '/stop') {
+        setInput(model, '');
+        options.onInterrupt();
+      } else if (/^\/(?:mode|model|effort|resume|status|help|exit|goal|plan)(?:\s|$)/u.test(value)) {
+        model.hint = 'Команды доступны после завершения хода. Esc остановить';
+      } else if (value) {
+        model.queue.push(value);
+        setInput(model, '');
+        historyIndex = -1;
+        model.scroll = null;
+      }
+
+      return;
+    }
+
     const pending = takeInput();
 
     if (value) {
@@ -499,6 +733,15 @@ export function createTuiView(options: {
   ): Promise<string> {
     if (closed || signal?.aborted) {
       return Promise.reject(new DOMException('Ввод отменён', 'AbortError'));
+    }
+
+    if (!prompt && model.queue.length && !model.paused) {
+      const value = model.queue.shift()!;
+
+      history.push(value);
+      add(value, 'user');
+      model.scroll = null;
+      return Promise.resolve(value);
     }
 
     if (prompt) {
@@ -557,11 +800,11 @@ export function createTuiView(options: {
    * и инструменты только после фиксации события, поэтому кадр spinner и счётчик
    * секунд обязаны обновляться без внешних событий. Повторный непустой вызов
    * меняет только фазу и сохраняет момент начала хода, ноль останавливает такты.
-   * Закрытый экран тактов не заводит, а пока поле занято вопросом или разрешением,
+   * Закрытый экран тактов не заводит, а пока на экране вопрос или разрешение,
    * строка активности скрыта и такту нечего перерисовывать. Момент начала и кадр
    * считаются монотонными часами, как и итоговая длительность хода.
    */
-  function setBusy(text: string | null): void {
+  function setBusy(text: string | null, detail?: string): void {
     if (closed) {
       return;
     }
@@ -572,10 +815,11 @@ export function createTuiView(options: {
       ticker = undefined;
     } else if (model.busy) {
       model.busy.text = text;
+      model.busy.detail = detail;
     } else {
-      model.busy = { text, since: performance.now() };
+      model.busy = { text, since: performance.now(), detail };
       ticker = setInterval(() => {
-        if (!model.editing) {
+        if (!model.panel && (!model.editing || model.running)) {
           schedule();
         }
       }, TICK_MS);
@@ -614,6 +858,7 @@ export function createTuiView(options: {
     closed = true;
     const error = new DOMException('Терминальный чат закрыт', 'AbortError');
 
+    onPanelAbort();
     takeInput()?.reject(error);
     modal?.reject(error);
     modal = null;
@@ -665,7 +910,25 @@ export function createTuiView(options: {
       model.task = text;
       schedule();
     },
+    jobs: (commands) => {
+      model.jobs = commands;
+      schedule();
+    },
     busy: setBusy,
+    startTurn: () => {
+      model.running = true;
+      model.editing = true;
+      model.toolFocus = null;
+      schedule();
+    },
+    endTurn: (completed) => {
+      onPanelAbort();
+      model.running = false;
+      model.hint = '';
+      model.paused = model.queue.length > 0 && (!completed || model.paused);
+      setBusy(null);
+    },
+    interact,
     hint: (text) => {
       model.hint = text;
       schedule();

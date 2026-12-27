@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 
-import { decideToolPermission } from './toolPermissionPolicy.mjs';
+import { decideToolPermission, glmChangePermission } from './toolPermissionPolicy.mjs';
 import { toolPermissionPathFacts } from './toolPermissionPaths.mjs';
 
 export const name = 'grigdesk-tool-permissions';
@@ -12,6 +12,101 @@ const DELEGATION_TOOLS = new Set([
   'subagent', 'subagent_fork', 'list_subagent_models', 'list_agents', 'wait_agent',
   'send_message', 'interrupt_agent',
 ]);
+
+/**
+ * В автономном терминале разрешение относится к конкретному вызову открытой ACP-сессии.
+ * Подтверждение штатного расширения песочницы остаётся внутри самого инструмента.
+ * Реестр проверяет разовый допуск и после всех обработчиков tools/pre-execute.
+ */
+export function installTerminalApprovals(ctx, owner) {
+  const tools = ctx.get('tools');
+  const sandbox = ctx.get('sandboxPolicy');
+  const approval = ctx.get('approval');
+  const grants = new WeakMap();
+  const ready = new WeakSet();
+  const denied = { kind: 'deny', reason: 'Нет разового разрешения на действие в терминале.' };
+
+  /**
+   * Продолженная сессия может иметь собственные настройки. До первого запроса
+   * сверяем их с профилем, затем повторяем проверку перед исполнением.
+   */
+  function eligible(agent) {
+    return Boolean(agent && agent.session.header.origin !== 'subagent'
+      && owner.agent(agent.session.id) === agent
+      && sandbox.resolve({ session: agent.session }).mode === 'workspace-write'
+      && (approval.overrideOf(agent.session) ?? approval.config.policy ?? 'ask') === 'ask');
+  }
+
+  const fingerprint = (exec) => exec.name === 'bash' ? undefined
+    : toolPermissionPathFacts(exec.agent.session.header.cwd, exec.arguments.file_path).fingerprint;
+
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    const change = glmChangePermission(exec.name, exec.arguments);
+
+    if (!change) {
+      return next();
+    }
+
+    const { agent, name, callId, token, arguments: args } = exec;
+
+    if (change.kind === 'deny' || !ready.has(agent) || !eligible(agent) || exec.signal.aborted) {
+      return denied;
+    }
+
+    const definition = tools.get(name, agent);
+    const grant = {
+      agent, name, callId, token, args, path: fingerprint(exec),
+      definition, execute: definition?.execute,
+    };
+    const result = await next();
+
+    if (result.kind !== 'allow' && result.kind !== 'ask') {
+      return result;
+    }
+
+    if (change.kind === 'ask' || result.kind === 'ask') {
+      const answer = await approval.request({
+        agent, toolName: name, callId, signal: exec.signal, reason: result.reason || change.reason,
+      });
+
+      if (answer !== 'allowed-once' || exec.signal.aborted) {
+        return denied;
+      }
+    }
+
+    grants.set(exec, grant);
+    return { kind: 'allow' };
+  }, { prepend: true, global: true });
+
+  tools.guard((exec) => {
+    const grant = grants.get(exec);
+
+    if (!grant && !glmChangePermission(exec.name, exec.arguments)) {
+      return undefined;
+    }
+
+    grants.delete(exec);
+
+    if (!grant || grant.agent !== exec.agent || grant.name !== exec.name || grant.callId !== exec.callId
+      || grant.token !== exec.token || grant.args !== exec.arguments || exec.signal.aborted
+      || !eligible(exec.agent) || grant.path !== fingerprint(exec)
+      || !grant.definition || grant.definition !== tools.get(exec.name, exec.agent)
+      || grant.execute !== grant.definition.execute) {
+      return denied.reason;
+    }
+
+    return undefined;
+  });
+
+  return (agent) => {
+    if (!eligible(agent)) {
+      return false;
+    }
+
+    ready.add(agent);
+    return true;
+  };
+}
 
 /**
  * Host policy читается один раз до boot и не расширяется значениями модели или settings.

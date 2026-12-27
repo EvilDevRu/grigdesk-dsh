@@ -3,7 +3,9 @@
  * Контроллер использует те же координаты для кликов, которые терминал уже показал.
  */
 import type { UpdateNotice } from '../updateCheck.ts';
+import { actionGroup, changeLabel, changeRows, groupable, type Tool, type ToolBlock } from './actions.ts';
 import { codeLine } from './code.ts';
+import { panelHint, panelRows as dialogRows, type Panel, type PanelArea } from './interaction.ts';
 import { markdownBlocks } from './markdown.ts';
 import { paint, type Background, type Segment, type Style } from './palette.ts';
 import { tableRows, type TableLine } from './table.ts';
@@ -15,17 +17,7 @@ interface Entry {
   literal: boolean;
 }
 
-export interface Tool {
-  name: string;
-  command: string;
-  status: string;
-  output: string;
-}
-
-export interface ToolBlock {
-  tool: Tool;
-  expanded: boolean;
-}
+export type { Tool, ToolBlock };
 
 export interface SelectModal {
   title: string;
@@ -38,6 +30,7 @@ export interface ChatStatus {
   model: string;
   effort?: string;
   directory: string;
+  access?: string;
 }
 
 export interface ScreenModel {
@@ -56,8 +49,13 @@ export interface ScreenModel {
   task: string;
   toolFocus: ToolBlock | null;
   modal: SelectModal | null;
+  panel: Panel | null;
+  running: boolean;
+  queue: string[];
+  jobs: string[];
+  paused: boolean;
   /** Строка активности на время хода: текст фазы и момент начала, по которому идёт счётчик. */
-  busy: { text: string; since: number } | null;
+  busy: { text: string; since: number; detail?: string } | null;
   color: boolean;
 }
 
@@ -82,6 +80,8 @@ export interface Frame {
   select?: { row: number; left: number; right: number; first: number; count: number };
   tools?: ToolArea[];
   input?: { row: number; lines: InputLine[] };
+  panel?: PanelArea;
+  queueRow?: number;
 }
 
 interface HistoryLine extends TableLine {
@@ -114,7 +114,8 @@ export function createScreen(title = ''): ScreenModel {
   return {
     title, update: null, entries: [], scroll: null, input: '', caret: 0, prompt: '› ',
     editing: true, hint: '', warning: '', status: null, task: '', toolFocus: null,
-    modal: null, busy: null, color: process.env.NO_COLOR === undefined,
+    modal: null, busy: null, panel: null, running: false, queue: [], jobs: [], paused: false,
+    color: process.env.NO_COLOR === undefined,
   };
 }
 
@@ -300,6 +301,13 @@ function markdownRows(entry: Entry, text: string, width: number): HistoryLine[] 
     }
   }
 
+  const first = rows[0];
+
+  if (offset && first && !first.surface && entry.style === 'normal' && !entry.literal) {
+    first.offset = 0;
+    first.segments = [segment('•  ', 'accent'), ...first.segments];
+  }
+
   return rows;
 }
 
@@ -318,11 +326,19 @@ function messageRows(entry: Entry, width: number): HistoryLine[] {
   let rows: HistoryLine[] = [];
 
   if (text.trim() && entry.style === 'user') {
-    const size = Math.min(width, panelWidth);
+    const size = width;
     const gutter = size >= 6 ? 3 : 0;
     const lines = text.split('\n').flatMap((line) => wrapSegments([segment(line)], size - gutter));
 
-    rows = panelRows(lines, size, 'user', segment('▌  ', 'user'), gutter);
+    rows = panelRows(lines, size, 'user', segment('   '), gutter);
+
+    if (gutter && rows[0]) {
+      if (text.startsWith('↪ ')) {
+        rows[0].segments = rows[0].segments.map((part) => ({ ...part, style: 'accent' }));
+      } else {
+        rows[0].segments[0] = segment('›  ', 'bold');
+      }
+    }
   } else if (text.trim()) {
     rows = markdownRows(entry, text, width);
   }
@@ -346,6 +362,29 @@ function toolRows(block: ToolBlock, available: number): HistoryLine[] {
   }
 
   const output = clean(tool.output).replace(/\n+$/u, '');
+  if (tool.change && width >= 12) {
+    const state = Object.hasOwn(toolStates, tool.status) ? toolStates[tool.status]! : toolStates.pending!;
+    const label = changeLabel(tool.change);
+    const room = width - lineWidth(label.slice(1)) - 6;
+
+    label[0]!.text = elide(label[0]!.text, Math.max(4, room));
+    const marker = segment(expanded ? '▾ ' : '▸ ', 'accent');
+    const segments = [segment('  '), marker, state, segment(' '), ...label];
+    const rows: HistoryLine[] = [{ segments, width, block }];
+
+    if (expanded) {
+      rows.push(...changeRows(tool.change, width));
+      for (const text of output.split('\n')) {
+        for (const parts of wrapSegments([segment(text, 'dim')], width)) {
+          rows.push({ segments: parts });
+        }
+      }
+    }
+
+    toolCache.set(block, { width, tool, expanded, rows });
+    return rows;
+  }
+
   const hasRail = width >= 12;
   const rail = segment('│ ', 'border');
   const state = Object.hasOwn(toolStates, tool.status) ? toolStates[tool.status]! : toolStates.pending!;
@@ -400,30 +439,64 @@ function toolRows(block: ToolBlock, available: number): HistoryLine[] {
 }
 
 /**
- * Сообщения отделены пустой строкой. Соседние инструменты образуют
- * компактную группу с общей полосой и одинаковым отступом.
+ * У группы собственный заголовок. После раскрытия её вызовы сохраняют
+ * независимые области клика, а обновления поступают в исходные блоки.
  */
-function historyRows(entries: ScreenModel['entries'], width: number): HistoryLine[] {
+function historyRows(model: ScreenModel, width: number): HistoryLine[] {
+  const { entries } = model;
   const rows: HistoryLine[] = [];
-  let previousTool = false;
 
-  for (const entry of entries) {
-    const tool = 'tool' in entry;
-    const next = tool ? toolRows(entry, width) : messageRows(entry, width);
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    const following = entries[i + 1];
 
-    if (next.length === 0) {
+    if ('tool' in entry && entry.tool.name === 'ask_user_question'
+      && (model.panel?.kind === 'question' && !following
+        || following && 'text' in following && following.style === 'user'
+          && following.text.startsWith('↪ '))) {
       continue;
     }
 
-    if (rows.length && (!tool || !previousTool)) {
-      rows.push({ segments: [] });
+    if (!('tool' in entry)) {
+      const next = messageRows(entry, width);
+
+      if (rows.length && next.length) {
+        rows.push({ segments: [] });
+      }
+
+      for (const row of next) {
+        rows.push(row);
+      }
+      continue;
     }
 
-    for (const line of next) {
-      rows.push(line);
+    const items = [entry];
+
+    if (groupable(entry)) {
+      let next = entries[i + 1];
+      while (next && groupable(next) && next.tool.name !== 'ask_user_question') {
+        items.push(next);
+        i += 1;
+        next = entries[i + 1];
+      }
     }
 
-    previousTool = tool;
+    if (items.length > 1) {
+      const block = actionGroup(items);
+      const marker = segment(block.expanded ? '  ▾ ' : '  ▸ ', 'accent');
+      const segments = [marker, segment(block.tool.name, 'dim')];
+
+      rows.push({ segments, width, block });
+      if (!block.expanded) {
+        continue;
+      }
+    }
+
+    for (const item of items) {
+      for (const row of toolRows(item, width)) {
+        rows.push(row);
+      }
+    }
   }
 
   return rows;
@@ -445,6 +518,7 @@ function footerInfo(model: ScreenModel): Segment[] {
     segment(model.status?.model ?? '', 'accent'),
     segment(model.status?.effort ?? '', 'dim'),
     segment(model.status?.directory ?? '', 'user'),
+    segment(model.status?.access ?? '', 'warning'),
     segment(model.task, 'normal'),
   ];
   const info: Segment[] = [];
@@ -591,7 +665,7 @@ function headerParts(model: ScreenModel, width: number): Segment[] {
 }
 
 /**
- * Строка активности заменяет поле на время хода: кадр spinner, фаза и время
+ * Строка активности показывает кадр spinner, фаза и время
  * с начала хода. Мост ACP присылает текст и инструменты только после фиксации
  * события сессии, поэтому до первого события эта строка — единственный признак
  * работы. В узком окне счётчик уходит первым, фаза остаётся.
@@ -611,20 +685,89 @@ export function activitySegments(busy: ScreenModel['busy'], now: number, width: 
 }
 
 /**
- * Поле отделяется от истории свободной строкой и занимает до пяти строк
- * черновика. Интервал, отступы и интерактивные зоны рассчитываются в клетках.
- * Момент `now` передаётся явно, чтобы кадр строки активности был предсказуем;
- * по умолчанию это монотонные часы, тем же источником датируется начало хода.
+ * Режим доступа остаётся рядом с моделью даже на узком экране. Сначала
+ * укорачиваем путь, затем прячем задачу и только потом уровень рассуждения.
+ */
+function statusRow(model: ScreenModel, width: number): Segment[] {
+  const { model: name, effort, directory, access } = model.status!;
+  const mode = singleLine(access ?? '');
+  const sep = segment(' · ', 'border');
+  const area = Math.max(0, width - cells(mode) - 3);
+  const title = singleLine(name);
+  const result: Segment[] = [];
+
+  if (area >= 4) {
+    result.push(segment(elide(title, area), 'bold'));
+    const extra = effort ? singleLine(effort) : '';
+
+    if (extra && lineWidth(result) + cells(extra) + 3 <= area) {
+      result.push(sep, segment(extra, 'dim'));
+    }
+
+    const remaining = area - lineWidth(result) - 3;
+    if (directory && remaining >= 8) {
+      const path = singleLine(directory);
+      const limit = model.task && remaining >= 30 ? Math.floor(remaining * 0.55) : remaining;
+      const shortened = '…/' + path.split(/[/\\]/u).at(-1);
+      const label = cells(path) > limit && cells(shortened) <= limit ? shortened : path;
+
+      result.push(sep, segment(elide(label, limit), 'user'));
+    }
+
+    result.push(sep);
+  }
+
+  result.push(segment(mode, 'warning'));
+  const space = width - lineWidth(result) - 3;
+
+  if (model.task && space >= 8) {
+    result.push(sep, segment(elide(singleLine(model.task), space), 'dim'));
+  }
+
+  return result;
+}
+
+/**
+ * Клавиши в нижней строке отражают действие Enter в текущем фокусе.
+ * Вопрос и запрос разрешения приоритетнее общих подсказок чата.
+ */
+function shortcuts(model: ScreenModel, panel: PanelArea | undefined, width: number, older: boolean): string {
+  if (panel && model.panel) {
+    return panelHint(model.panel, panel, width);
+  }
+  if (model.toolFocus) {
+    return 'Enter раскрыть / свернуть   Tab дальше   Esc к вводу';
+  }
+  if (older) {
+    return '↓ PgDn · к новым сообщениям';
+  }
+  if (model.hint) {
+    return singleLine(model.hint);
+  }
+  if (model.running) {
+    const edit = model.queue.length ? '   ↑ изменить' : '';
+
+    return width < 52 ? 'Enter в очередь  Esc стоп' : `Enter в очередь   Esc стоп${edit}   Tab действия`;
+  }
+
+  return model.paused ? '↑ изменить очередь   Enter отправить'
+    : 'Enter отправить   Tab действия   /mode доступ   /help';
+}
+
+/**
+ * История получает оставшиеся строки после ввода и подсказок. Панель запроса
+ * и очередь живут над полем и не меняют координаты редактируемого черновика.
  */
 export function render(model: ScreenModel, width: number, height: number, now = performance.now()): Frame {
   const inset = width >= 28 ? 2 : 0;
   const inner = width - inset * 2;
-  const row = (parts: Segment[]) => ' '.repeat(inset) + draw(parts, inner, model.color) + ' '.repeat(inset);
+  const margin = ' '.repeat(inset);
+  const row = (parts: Segment[], bg?: Background) => margin + draw(parts, inner, model.color, bg) + margin;
   const lines: string[] = [];
   const footer = height >= 4;
   const history = { top: 0, max: 0, page: 0 };
 
-  if (height >= 2) {
+  if (height >= 2 && (!model.panel || height >= 8)) {
     lines.push(row(headerParts(model, inner)));
   }
 
@@ -636,81 +779,147 @@ export function render(model: ScreenModel, width: number, height: number, now = 
     lines.push(row([]));
   }
 
-  const padded = composerPadded(width, height);
+  const withStatus = Boolean(model.status?.access) && height >= 9;
+  const foot = Number(footer) + Number(withStatus);
+  const choosing = model.panel?.focus === 'options';
+  const padded = composerPadded(width, height) && !choosing;
   const composer = inputLines(model, width, padded);
   const cursorLine = caretRow(composer, model.caret);
-  const available = height - lines.length - Number(footer) - 2 * Number(padded);
-  const maxInput = Math.min(5, available > 2 ? available - 2 : 1);
+  const available = height - lines.length - foot - 2 * Number(padded);
+  const maxInput = Math.min(5, Math.max(1, available - (model.panel ? 5 : 2)));
   const inputStart = Math.max(0, Math.min(cursorLine, composer.length - maxInput));
-  const input = composer.slice(inputStart, inputStart + maxInput);
-  history.page = available - input.length;
+  const input = choosing ? [] : composer.slice(inputStart, inputStart + maxInput);
+  const lower: string[] = [];
+  const room = available - input.length;
+  let queueRow: number | undefined;
+  let panel: PanelArea | undefined;
 
-  const transcript = historyRows(model.entries, inner);
+  if (model.panel) {
+    const draft = choosing && model.input && room >= 7;
+    const dialog = dialogRows(model.panel, inner, room - Number(Boolean(draft)));
+
+    panel = dialog.area;
+    for (const line of dialog.lines) {
+      lower.push(row(line.segments, line.surface));
+    }
+    if (draft) {
+      lower.push(row([segment('Черновик  ', 'dim'), segment(singleLine(model.input))], 'composer'));
+    } else if (model.panel.focus === 'draft' && lower.length < room) {
+      lower.push(row([segment('Вопрос ждёт ответа', 'warning'), segment(' · Shift+← или F4', 'dim')]));
+    }
+  } else {
+    if (model.running && model.busy && room > 0) {
+      const activityWidth = Math.min(inner, cells(singleLine(model.busy.text)) + 15);
+
+      lower.push(row(activitySegments(model.busy, now, activityWidth)));
+      if (model.busy.detail && room > 2) {
+        const detail = elide(singleLine(model.busy.detail), inner - 4);
+
+        lower.push(row([segment('  └ ', 'border'), segment(detail, 'dim')]));
+      }
+    }
+
+    if (model.jobs.length && lower.length + Number(model.queue.length > 0) < room) {
+      const label = `В фоне ${model.jobs.length}  ·  `;
+      const command = elide(singleLine(model.jobs.at(-1)!), inner - cells(label));
+
+      lower.push(row([segment(label, 'accent'), segment(command, 'dim')]));
+    }
+  }
+
+  if (model.queue.length && lower.length < room) {
+    const queued = model.paused ? 'На паузе' : 'В очереди';
+    const text = `${queued} ${model.queue.length}  ›  `;
+    const preview = elide(singleLine(model.queue.at(-1)!), inner - cells(text));
+
+    lower.push(row([segment(text, 'accent'), segment(preview, 'dim')]));
+    queueRow = lines.length + room;
+  }
+
+  history.page = room - lower.length;
+  const transcript = historyRows(model, inner);
   const tools: ToolArea[] = [];
   history.max = Math.max(0, transcript.length - history.page);
   history.top = Math.min(model.scroll ?? history.max, history.max);
 
-  for (const [offsetIndex, entry] of transcript.slice(history.top, history.top + history.page).entries()) {
+  for (const [index, entry] of transcript.slice(history.top, history.top + history.page).entries()) {
     const { block, segments, offset = 0 } = entry;
-    const visibleWidth = entry.width ?? lineWidth(segments);
+    const visibleWidth = Math.min(inner - offset, entry.width ?? lineWidth(segments));
     const focused = block && model.toolFocus === block;
+    const start = inset + offset;
 
     if (block) {
       tools.push({
-        block, row: lines.length + 1, left: inset + offset + 1,
-        right: inset + offset + visibleWidth, index: history.top + offsetIndex,
+        block, row: lines.length + 1, left: start + 1,
+        right: start + visibleWidth, index: history.top + index,
       });
     }
 
-    const start = inset + offset;
     const parts = focused && visibleWidth >= 12 ? [segment('▐ ', 'accent'), ...segments.slice(1)] : segments;
 
     lines.push(' '.repeat(start) + draw(parts, visibleWidth, model.color,
       focused ? 'selected' : entry.surface) + ' '.repeat(width - start - visibleWidth));
   }
 
-  while (lines.length < height - input.length - Number(footer) - Number(padded)) {
+  while (lines.length < height - input.length - foot - 2 * Number(padded) - lower.length) {
     lines.push(row([]));
   }
 
+  if (panel) {
+    panel.row = lines.length + 1;
+  }
+  lines.push(...lower);
+
+  const edge = model.editing ? segment('  ') : segment('│ ', 'border');
+  if (padded) {
+    lines.push(row([], model.editing ? 'composer' : undefined));
+  }
   const inputRow = lines.length + 1;
-  const margin = ' '.repeat(inset);
-  const rail = segment('│ ', model.warning ? 'warning' : model.editing ? 'user' : 'border');
 
   for (const line of input) {
-    const placeholder = model.prompt === '› ' ? 'Спроси что угодно…' : '';
     const prefix = model.editing && line === composer[0] && width >= 6 ? model.prompt : '';
-    // Во время хода поле занято строкой активности: spinner, фаза и время с начала хода.
     const content = model.editing
-      ? [segment(prefix, 'user'), segment(line.text.slice(prefix.length), 'normal')]
+      ? [segment(prefix, 'bold'), segment(line.text.slice(prefix.length), 'normal')]
       : activitySegments(model.busy, now, inner - 4 * Number(padded));
 
-    if (model.editing && !model.input) {
-      content.push(segment(placeholder, 'dim'));
+    if (model.editing && !model.input && model.prompt === '› ') {
+      const prompt = model.panel?.focus === 'custom' ? 'Свой ответ…'
+        : model.running ? 'Добавьте сообщение в очередь…' : 'Спроси что угодно…';
+
+      content.push(segment(prompt, 'dim'));
     }
 
-    lines.push(padded ? margin + paint(rail, model.color, 'composer')
+    lines.push(padded ? margin + paint(edge, model.color, 'composer')
       + draw(content, inner - 4, model.color, 'composer')
       + paint(segment('  '), model.color, 'composer') + margin : row(content));
   }
 
   if (padded) {
-    lines.push(margin + draw([rail], inner, model.color, 'composer') + margin);
+    lines.push(row([edge], 'composer'));
+  }
+
+  const older = history.top < history.max;
+
+  if (withStatus) {
+    lines.push(row(statusRow(model, inner)));
   }
 
   if (footer) {
-    lines.push(row(footerRow(model, inner, history.top < history.max, tools.length > 0)));
+    lines.push(row(withStatus || panel || model.running
+      ? [segment(shortcuts(model, panel, inner, older), 'dim')]
+      : footerRow(model, inner, older, tools.length > 0)));
   }
 
   const currentLine = composer[cursorLine]!;
-  const cursor = model.editing && model.toolFocus === null ? {
+  const editing = model.editing && !choosing;
+  const cursor = editing && model.toolFocus === null ? {
     row: inputRow + cursorLine - inputStart,
     column: currentLine.columns[model.caret - currentLine.start] ?? 1,
   } : null;
 
   return {
-    lines, cursor, history, tools,
-    input: model.editing ? { row: inputRow, lines: input } : undefined,
+    lines, cursor, history, tools, panel, queueRow,
+    input: editing ? { row: inputRow, lines: input } : undefined,
   };
 }
 

@@ -3,8 +3,15 @@
 
 import { RequestError } from '@agentclientprotocol/sdk';
 
+import { installTerminalApprovals } from './toolPermissionGate.mjs';
+
+const terminal = process.env.GRIGDESK_DSH_TERMINAL_CHAT;
+const glm = terminal === '1';
+const askBeforeChanges = glm && process.env.GRIGDESK_DSH_TERMINAL_ASK === '1';
+
 export const name = 'grigdesk-acp-settings';
-export const inject = ['settingsController', 'settings'];
+export const inject = ['settingsController', 'settings',
+  ...askBeforeChanges ? ['tools', 'approval', 'sandboxPolicy'] : []];
 
 /**
  * SDK сохраняет бизнес-причину controller через штатный RequestError.
@@ -40,7 +47,7 @@ export function apply(ctx) {
   ctx.provide('grigdeskAcpSettingsBridge', {
     capabilities: { 'grigdesk.settings': { contract: 1 } },
     configure(app, owner) {
-      if (process.env.GRIGDESK_DSH_TERMINAL_CHAT === '1') {
+      if (glm || terminal === 'deepseek' || terminal === 'qwen') {
         configureTerminal(ctx, app, owner);
       }
 
@@ -65,6 +72,8 @@ export function apply(ctx) {
  * Ответы детей и команды используют штатные lifecycle и журнал Harness.
  */
 function configureTerminal(ctx, app, owner) {
+  const ready = askBeforeChanges ? installTerminalApprovals(ctx, owner) : undefined;
+
   /**
    * Root проверяется через ACP owner, а принадлежность ребёнка — реестром DSH.
    * Произвольно указанный идентификатор сессии не получает канал консоли.
@@ -81,6 +90,37 @@ function configureTerminal(ctx, app, owner) {
     } catch {
       return undefined;
     }
+  }
+
+  ctx.on('user-questions/request', (request, next) => {
+    const root = rootFor(request.agent);
+
+    if (!root || !glm && root !== request.agent) {
+      return next();
+    }
+
+    return owner.client().request('_grigdesk/terminal/question', {
+      sessionId: root.session.id,
+      questions: request.questions,
+    }, { signal: request.signal });
+  }, { global: true });
+
+  ctx.on('session/event', (session, event) => {
+    if ((event.type !== 'job/registered' && event.type !== 'job/settled')
+      || event.data.kind !== 'bash' || owner.agent(session.id)?.session !== session) {
+      return;
+    }
+
+    void owner.client().notify('_grigdesk/terminal/job', {
+      sessionId: session.id,
+      id: event.data.jobId,
+      command: event.data.label,
+      active: event.type === 'job/registered',
+    }).catch(() => {});
+  }, { global: true });
+
+  if (!glm) {
+    return;
   }
 
   const planTools = new Set([
@@ -132,6 +172,10 @@ function configureTerminal(ctx, app, owner) {
       throw RequestError.invalidParams();
     }
 
+    if (ready) {
+      return { askBeforeChanges: ready(owner.agent(params.sessionId)) };
+    }
+
     ctx.get('schedule')?.notifySessionAvailable();
 
     return {};
@@ -141,7 +185,8 @@ function configureTerminal(ctx, app, owner) {
     const agent = typeof params.sessionId === 'string' && owner.agent(params.sessionId);
     const commands = ctx.get('commands');
 
-    if (!agent || !commands || typeof params.line !== 'string' || !/^\/(plan|goal)(?:\s|$)/u.test(params.line)) {
+    if (!agent || !commands || typeof params.line !== 'string'
+      || !/^\/(plan|goal)(?:\s|$)/u.test(params.line)) {
       throw RequestError.invalidParams();
     }
 
@@ -151,19 +196,6 @@ function configureTerminal(ctx, app, owner) {
       return execution?.result ?? { kind: 'error', text: 'Команда недоступна в этой сессии.' };
     });
   });
-
-  ctx.on('user-questions/request', (request, next) => {
-    const root = rootFor(request.agent);
-
-    if (!root) {
-      return next();
-    }
-
-    return owner.client().request('_grigdesk/terminal/question', {
-      sessionId: root.session.id,
-      questions: request.questions,
-    }, { signal: request.signal });
-  }, { global: true });
 
   ctx.on('schedule/resolve-agent', (sessionId, next) => {
     const agent = owner.agent(sessionId);

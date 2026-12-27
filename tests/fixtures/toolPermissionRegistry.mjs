@@ -28,6 +28,7 @@ await ctx.plugin(Approval, { policy: 'ask' });
 
 const scenario = process.argv[3];
 const qwen = scenario.startsWith('qwen-');
+const terminal = scenario.startsWith('terminal-');
 const mode = scenario.startsWith('readonly') ? 'read-only'
   : qwen || scenario.startsWith('automatic') ? 'auto' : 'default';
 const scratch = process.cwd();
@@ -157,6 +158,9 @@ if (scenario === 'automatic-hook-ask') {
  * внутренние действия, запись вне корня, защищённый путь и делегирование.
  */
 const scenarioTool = {
+  'terminal-read': 'read',
+  'terminal-bash': 'bash',
+  'terminal-edit': 'edit',
   'automatic-present': 'present',
   'default-present': 'present',
   'readonly-present': 'present',
@@ -225,18 +229,29 @@ if (scenario === 'qwen-child-nonreview') {
   }
 }
 
-await ctx.plugin(gate, {
-  format: 1,
-  consumer: 'deepseek-chat',
-  mode,
-  workspaceRoot: root,
-  revision: 'grigdesk-tool-permissions-v1',
-  workActions: scenario === 'qwen-child-nonreview' ? { [workTool]: { read: 'read' } } : {},
-  ...(qwen && { qwenWorkflow: { additionalRoots: [additionalRoot] } }),
-});
+if (terminal) {
+  const ready = gate.installTerminalApprovals(ctx, {
+    agent: (id) => id === session.id ? agent : undefined,
+  });
+
+  assert.equal(ready(child), false);
+  if (scenario !== 'terminal-not-ready') {
+    assert.equal(ready(agent), true);
+  }
+} else {
+  await ctx.plugin(gate, {
+    format: 1,
+    consumer: 'deepseek-chat',
+    mode,
+    workspaceRoot: root,
+    revision: 'grigdesk-tool-permissions-v1',
+    workActions: scenario === 'qwen-child-nonreview' ? { [workTool]: { read: 'read' } } : {},
+    ...(qwen && { qwenWorkflow: { additionalRoots: [additionalRoot] } }),
+  });
+}
 ctx.emit('agent/created', { agent, source: 'new' });
 
-const childScenario = scenario === 'child' || scenario.startsWith('qwen-child-');
+const childScenario = ['child', 'terminal-child'].includes(scenario) || scenario.startsWith('qwen-child-');
 
 if (childScenario) {
   ctx.emit('agent/created', { agent: child, source: 'new' });
@@ -246,7 +261,7 @@ if (scenario === 'swapped-agent') {
   ctx.emit('agent/created', { agent: otherAgent, source: 'new' });
 }
 
-if (scenario === 'bypass') {
+if (scenario === 'bypass' || scenario === 'terminal-bypass') {
   ctx.on('tools/pre-execute', async () => ({ kind: 'allow' }), { prepend: true });
 }
 
@@ -288,7 +303,38 @@ const pending = qwen ? undefined : executeOne({
   agent: childScenario ? child : agent,
 });
 
-if (qwen) {
+if (terminal) {
+  const prompt = !['terminal-child', 'terminal-bypass', 'terminal-not-ready', 'terminal-read']
+    .includes(scenario);
+  const allowed = ['terminal-repeat', 'terminal-read', 'terminal-edit', 'terminal-bash'].includes(scenario);
+
+  if (prompt) {
+    await Promise.race([question, pending.then(() => assert.fail('Нет запроса разрешения'))]);
+    assert.equal(effects, 0);
+    if (scenario === 'terminal-swapped-args') {
+      executingContext.arguments = { ...executingArguments, content: 'другое' };
+    }
+
+    answer(scenario === 'terminal-reject' ? 'rejected' : 'allowed-once');
+  }
+
+  assert.equal((await pending).isError, !allowed);
+  assert.equal(questions, Number(prompt));
+  assert.equal(effects, Number(allowed));
+
+  if (scenario === 'terminal-repeat') {
+    const again = executeOne({
+      name: toolName, callId: 'again', arguments: argumentsForCall, signal: controller.signal, agent,
+    });
+
+    await Promise.race([
+      twoQuestions.promise, again.then(() => assert.fail('Допуск был использован дважды')),
+    ]);
+    answer('rejected');
+    assert.equal((await again).isError, true);
+    assert.equal(effects, 1);
+  }
+} else if (qwen) {
   const allowed = ['qwen-child-read-ok', 'qwen-workflow-fg-allow'].includes(scenario);
   const denial = scenario === 'qwen-child-outside' ? /за пределами доступа критика Qwen/u
     : /недоступно в режиме независимого ревью Qwen/u;

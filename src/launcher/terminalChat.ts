@@ -2,9 +2,10 @@ import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, relative, sep } from 'node:path';
 
+import { answerQuestions, permissionPanel, toolDisplay } from './chatActions.ts';
 import { openChatAcp, record, type AcpPeer } from './chatAcp.ts';
 import type { Style } from './tui/palette.ts';
-import { elapsedLabel, type Tool, type ToolBlock } from './tui/screen.ts';
+import { elapsedLabel, type ToolBlock } from './tui/screen.ts';
 import { clean } from './tui/text.ts';
 import { createTuiView, type TuiView } from './tui/view.ts';
 import {
@@ -41,7 +42,9 @@ const providerChoices: Choice<ChatProvider>[] = [
   { value: 'qwen', name: 'Qwen' },
 ];
 const modeChoices: Choice<ChatMode>[] = [
-  { value: 'workspace-write', name: 'Запись в рабочей папке' }, { value: 'read-only', name: 'Только чтение' },
+  { value: 'ask', name: 'Спрашивать' },
+  { value: 'workspace-write', name: 'Авто' },
+  { value: 'read-only', name: 'Только чтение' },
 ];
 
 /**
@@ -54,31 +57,6 @@ function displayDirectory(cwd: string): string {
   return fromHome === '' ? '~'
     : isAbsolute(fromHome) || fromHome === '..' || fromHome.startsWith('..' + sep) ? cwd
     : '~' + sep + fromHome;
-}
-
-/**
- * Harness поставляет текст результата в ACP content. Для других форм ACP
- * сохраняем текстовый rawOutput, когда содержимое не имеет текстовой части.
- */
-function toolDisplay(event: Record<string, unknown>, safe: (text: string) => string): Tool {
-  const input = record(event.rawInput);
-  const name = typeof event.title === 'string' ? event.title : 'Инструмент';
-  const shell = event.kind === 'execute' || name === 'bash';
-  const command = shell && typeof input.command === 'string' ? input.command : '';
-  const content = Array.isArray(event.content) ? event.content.map(record).flatMap((item) => {
-    const { text } = record(item.content);
-
-    return typeof text === 'string' ? [text] : [];
-  }).join('\n') : '';
-  const output = content || (typeof event.rawOutput === 'string'
-    ? event.rawOutput : event.rawOutput == null ? '' : JSON.stringify(event.rawOutput, null, 2));
-
-  return {
-    name: safe(name),
-    command: safe(command),
-    status: typeof event.status === 'string' ? event.status : '',
-    output: safe(output),
-  };
 }
 
 /** Мост закрывает вызов только результатом; отменённые вручную вызовы помечает терминал. */
@@ -201,8 +179,6 @@ export async function runTerminalChat(
   const safe = (value: string) => credential
     ? clean(value).replaceAll(credential, '[ключ скрыт]') : clean(value);
   const print = (value: string, style?: Style, literal?: boolean) => view.print(safe(value), style, literal);
-  const ask = (question: string, signal = stop.signal, style?: Style) =>
-    view.ask(question, AbortSignal.any([stop.signal, signal]), style);
 
   /**
    * Ctrl+C отменяет активный ход. Повторное прерывание или истечение срока
@@ -262,7 +238,17 @@ export async function runTerminalChat(
       return 0;
     }
 
-    const mode = options.mode ?? await pick(view, 'Доступ к файлам', modeChoices);
+    const modes = modeChoices.filter(({ value }) => {
+      if (options.schedule) {
+        return value === 'workspace-write';
+      }
+      if (value === 'read-only') {
+        return !options.writableRoots?.length;
+      }
+
+      return value !== 'ask' || provider === 'glm';
+    });
+    let mode = options.mode ?? await pick(view, 'Доступ к файлам', modes);
 
     if (!mode) {
       return 0;
@@ -289,9 +275,42 @@ export async function runTerminalChat(
       }
     }
 
+    while (!stop.signal.aborted && mode) {
+      mode = await runProfile(provider, mode, modes);
+    }
+  } catch (error) {
+    if (!stop.signal.aborted) {
+      failure = safe(`Ошибка чата · ${(error as Error).message}`);
+      return 1;
+    }
+  } finally {
+    clearTimeout(timer);
+    view.close(failure);
+    stop.abort();
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', terminate);
+  }
+
+  return exitCode;
+
+  /**
+   * Режим определяет домашний каталог сессий и политику процесса. При смене
+   * закрываем старый ACP и его профиль до открытия новой сессии, даже при отказе.
+   */
+  async function runProfile(
+    provider: ChatProvider, mode: ChatMode, modes: Choice<ChatMode>[],
+  ): Promise<ChatMode | undefined> {
+    sessionId = undefined;
+    config = undefined;
+    tools.clear();
+    tasks.clear();
+    thoughts.clear();
+    view.task('');
+    view.jobs([]);
     const profile = await createChatProfile(options, provider, mode, stop.signal);
     credential = profile.credential;
     const connection = providerChoices.find(({ value }) => value === provider)!.name;
+    const jobs = new Map<string, string>();
     const access = modeChoices.find(({ value }) => value === mode)!.name;
 
     /**
@@ -307,6 +326,7 @@ export async function runTerminalChat(
         model: safe(model ? modelId(model) : connection),
         effort: effort ? safe(effort) : undefined,
         directory: safe(displayDirectory(options.cwd)),
+        access,
       });
 
       return title;
@@ -346,7 +366,12 @@ export async function runTerminalChat(
             tracked.set(id, { event, block });
 
             if (turn && !turn.signal.aborted) {
-              view.busy(safe(toolPhase(tracked)));
+              const active = [...tracked.values()].filter((item) => !finishedTool(item.event));
+              const latest = active.at(-1)?.block.tool;
+              const detail = latest?.command || latest?.change?.path || '';
+              const count = active.length > 1 ? `В работе ${active.length} · ` : '';
+
+              view.busy(safe(toolPhase(tracked)), count + detail);
             }
           } else if (update.sessionUpdate === 'agent_thought_chunk' && typeof content.text === 'string'
             && clean(content.text).trim()) {
@@ -380,38 +405,28 @@ export async function runTerminalChat(
             print(`· ${String(params.name)} · ${String(params.status)}\n${String(params.text ?? '')}`, 'dim');
           }
         },
+        job: (params) => {
+          if (params.sessionId !== sessionId || typeof params.id !== 'string') {
+            return;
+          }
+
+          if (params.active === true && typeof params.command === 'string') {
+            jobs.set(params.id, safe(params.command));
+          } else {
+            jobs.delete(params.id);
+          }
+
+          view.jobs([...jobs.values()]);
+        },
         question: (params) => {
           const current = turn;
           const pending = approvalQueue.then(async () => {
-            if (!current || current.signal.aborted || params.sessionId !== sessionId
+            if (!current || current !== turn || current.signal.aborted || params.sessionId !== sessionId
               || !Array.isArray(params.questions)) {
               return { answers: [] };
             }
 
-            const answers = [];
-
-            for (const item of params.questions) {
-              const question = record(item);
-              const choices = Array.isArray(question.options) ? question.options.map(record) : [];
-
-              print(String(question.question ?? ''), 'accent');
-              if (question.detail) {
-                print(`${String(question.detail)}\n`);
-              }
-              if (choices.length) {
-                print(choices.map((choice, index) => `${index + 1}. ${String(choice.label)}`).join('\n'));
-              }
-
-              const response = (await ask('Ответ › ', current.signal)).trim();
-              const choice = /^\d+$/u.test(response) ? choices[Number(response) - 1] : undefined;
-              answers.push({
-                id: question.id,
-                selected: choice ? [choice.label] : [],
-                ...!choice && response ? { custom: response } : {},
-              });
-            }
-
-            return { answers };
+            return answerQuestions(view, params.questions, current.signal, safe);
           });
           approvalQueue = pending.catch(() => {});
 
@@ -425,24 +440,27 @@ export async function runTerminalChat(
               return abortOutcome;
             }
 
-            const options = Array.isArray(params.options) ? params.options.map(record) : [];
-            const allow = options.find(({ kind }) => kind === 'allow_once');
-            const reject = options.find(({ kind }) => kind === 'reject_once');
+            const choices = Array.isArray(params.options) ? params.options.map(record) : [];
+            const allow = choices.find(({ kind }) => kind === 'allow_once');
+            const reject = choices.find(({ kind }) => kind === 'reject_once');
             let approved = false;
 
-            if (mode === 'workspace-write' && typeof allow?.optionId === 'string') {
+            if (mode !== 'read-only' && typeof allow?.optionId === 'string') {
               const detail = record(params.toolCall);
               const tool = typeof detail.toolCallId === 'string' && sessionId
                 ? tools.get(sessionId)?.get(detail.toolCallId)?.event : undefined;
-              const args = detail.rawInput ?? tool?.rawInput;
-              print(`Запрос разрешения · ${String(detail.title ?? tool?.title ?? 'инструмент')}`, 'warning');
+              const event = { ...tool, ...detail };
 
-              if (args !== undefined) {
-                print(JSON.stringify(args, null, 2).slice(0, 4000), 'normal', true);
+              if (mode === 'ask' && (!tool || finishedTool(tool) || !event.rawInput)) {
+                return abortOutcome;
               }
 
-              const confirmation = await ask('Разрешить один раз? [y/N] › ', currentTurn.signal, 'warning');
-              approved = /^(y|д|да)$/iu.test(confirmation.trim());
+              const spec = permissionPanel(event, options.cwd, safe);
+              const result = await view.interact(spec, currentTurn.signal);
+              approved = result.selected[0] === 0 && currentTurn === turn && !currentTurn.signal.aborted;
+              if (!approved) {
+                view.note('Действие отклонено.');
+              }
             }
 
             const id = approved ? allow?.optionId : reject?.optionId;
@@ -471,6 +489,20 @@ export async function runTerminalChat(
         const workspace = { cwd: options.cwd, mcpServers: [] };
 
         /**
+         * Новый процесс обязан подтвердить установку проверки до первого хода.
+         * При продолжении сессии проверяем также сохранённые права этой сессии.
+         */
+        async function ready(id: string): Promise<void> {
+          if (options.schedule || mode === 'ask') {
+            const result = await client.request('_grigdesk/terminal/ready', { sessionId: id });
+
+            if (mode === 'ask' && result.askBeforeChanges !== true) {
+              throw new Error('Harness не подтвердил режим «Спрашивать».');
+            }
+          }
+        }
+
+        /**
          * Продолжение выбирает только сессии этой рабочей папки. При отказе
          * открыть другую сессию текущая привязка и её параметры сохраняются.
          */
@@ -481,6 +513,7 @@ export async function runTerminalChat(
 
           try {
             const resumed = await client.request('session/resume', { ...workspace, sessionId: id });
+            await ready(id);
             config = resumed.configOptions;
 
             const { current, choices } = configChoice(config, 'model');
@@ -500,6 +533,8 @@ export async function runTerminalChat(
             await client.request('session/close', { sessionId: previous }, 5000);
             tools.delete(previous);
             thoughts.clear();
+            jobs.clear();
+            view.jobs([]);
           }
 
           view.task(tasks.get(id) ?? '');
@@ -563,6 +598,7 @@ export async function runTerminalChat(
 
           sessionId = created.sessionId;
           config = created.configOptions;
+          await ready(sessionId);
         }
 
         if (options.model) {
@@ -575,16 +611,11 @@ export async function runTerminalChat(
           await selectConfig('reasoning_effort', 'Уровень рассуждения', options.effort);
         }
 
-        if (options.schedule) {
-          await client.request('_grigdesk/terminal/ready', { sessionId });
-        }
-
         updateStatus();
         view.busy(null);
-        view.note(access);
 
         while (!stop.signal.aborted) {
-          const value = (await ask('')).trim();
+          const value = (await view.ask('', stop.signal)).trim();
           const [command, ...rest] = value.split(/\s+/u);
           const arg = rest.join(' ') || undefined;
 
@@ -593,7 +624,27 @@ export async function runTerminalChat(
               case '':
                 break;
               case '/exit':
-                return 0;
+                return;
+              case '/mode': {
+                const target = arg ? modes.find(({ value }) => value === arg)?.value
+                  : await pick(view, 'Режим доступа · смена откроет новую сессию', modes, mode);
+
+                if (!target) {
+                  print('Доступные режимы · ' + modes.map(({ value }) => value).join(', '), 'warning');
+                } else if (target !== mode) {
+                  const current = configChoice(config, 'model').current;
+
+                  options = {
+                    ...options, resume: undefined, last: false, mode: target,
+                    model: current ? modelId(current) : options.model,
+                    effort: configChoice(config, 'reasoning_effort').current,
+                  };
+                  view.note('Смена режима · открываю новую сессию.');
+                  return target;
+                }
+
+                break;
+              }
               case '/model':
                 print(`Модель · ${await selectConfig('model', 'Модель', arg)}`);
                 break;
@@ -606,6 +657,7 @@ export async function runTerminalChat(
               case '/status':
                 print(`${updateStatus()}\n${access} · ${options.cwd}\nСессия ${sessionId}`);
                 break;
+              case '?':
               case '/help':
                 print(`${chatHelp}\n`);
                 break;
@@ -621,9 +673,6 @@ export async function runTerminalChat(
 
                 if (target && target !== sessionId) {
                   await resume(target);
-                  if (options.schedule) {
-                    await client.request('_grigdesk/terminal/ready', { sessionId });
-                  }
                   updateStatus();
                 }
 
@@ -653,18 +702,24 @@ export async function runTerminalChat(
                 }
 
                 view.task(task);
+                view.startTurn();
                 view.busy(modelPhase);
+                let completed = false;
 
                 try {
-                  await client.request('session/prompt', {
+                  const result = await client.request('session/prompt', {
                     sessionId, prompt: [{ type: 'text', text: prompt }],
                   }, 0);
 
-                  if (!turn.signal.aborted) {
+                  completed = !turn.signal.aborted && result.stopReason === 'end_turn';
+
+                  if (completed) {
                     view.note(`Готово · ${elapsedLabel(performance.now() - started)}`);
+                  } else if (!turn.signal.aborted) {
+                    print(`Ход прерван · ${String(result.stopReason ?? 'нет статуса')}`, 'warning');
                   }
                 } finally {
-                  view.busy(null);
+                  view.endTurn(completed);
 
                   if (turn.signal.aborted) {
                     print('Ход отменён.', 'warning');
@@ -691,19 +746,5 @@ export async function runTerminalChat(
     } finally {
       await profile.cleanup();
     }
-  } catch (error) {
-    if (!stop.signal.aborted) {
-      // Кадр TUI после close уже не рисуется: ошибку терминал покажет после восстановления экрана.
-      failure = safe(`Ошибка чата · ${(error as Error).message}`);
-      return 1;
-    }
-  } finally {
-    clearTimeout(timer);
-    view.close(failure);
-    stop.abort();
-    process.off('SIGINT', interrupt);
-    process.off('SIGTERM', terminate);
   }
-
-  return exitCode;
 }

@@ -11,6 +11,7 @@ export type Key =
   | { kind: 'backspace' }
   | { kind: 'delete' }
   | { kind: 'tab' }
+  | { kind: 'answer' }
   | { kind: 'up' } | { kind: 'down' } | { kind: 'left' } | { kind: 'right' }
   | { kind: 'pageUp' } | { kind: 'pageDown' } | { kind: 'home' } | { kind: 'end' }
   | { kind: 'ctrl'; key: string }
@@ -217,7 +218,9 @@ export class KeyDecoder {
       case 'C':
         return { kind: 'right' };
       case 'D':
-        return { kind: 'left' };
+        return parameters === '1;2' ? { kind: 'answer' } : { kind: 'left' };
+      case 'S':
+        return input.startsWith('\x1bO') ? { kind: 'answer' } : undefined;
       case 'H':
         return { kind: 'home' };
       case 'F':
@@ -239,6 +242,10 @@ export class KeyDecoder {
 
         if (code === '6') {
           return { kind: 'pageDown' };
+        }
+
+        if (code === '14') {
+          return { kind: 'answer' };
         }
 
         if (code === '1' || code === '7') {

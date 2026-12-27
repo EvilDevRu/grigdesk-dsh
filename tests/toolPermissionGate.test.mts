@@ -4,6 +4,8 @@ import test from 'node:test';
 import { runToolPermissionRegistry } from './helpers/deepseekToolRegistry.mts';
 
 for (const scenario of [
+  'terminal-repeat', 'terminal-reject', 'terminal-child', 'terminal-bypass',
+  'terminal-swapped-args', 'terminal-not-ready', 'terminal-read', 'terminal-bash', 'terminal-edit',
   'allow', 'reject', 'abort', 'bypass', 'parallel', 'unavailable', 'throwing', 'hook-deny',
   'automatic', 'automatic-bash', 'automatic-hook-ask', 'automatic-hook-deny',
   'automatic-web-search', 'automatic-web-fetch', 'default-web-search', 'default-web-fetch',

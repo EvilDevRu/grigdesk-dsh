@@ -35,9 +35,11 @@ const tones = {
 };
 
 const backgrounds = {
-  user: '31;48;51',
-  tool: '35;43;54',
-  composer: '36;47;59',
+  user: '39;40;43',
+  tool: '26;28;31',
+  composer: '30;31;34',
+  added: '16;41;29',
+  removed: '48;24;27',
   selected: '42;60;79',
   code: '30;36;46',
   quote: '45;41;38',
