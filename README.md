@@ -126,6 +126,36 @@ approval, including repeated commands. The other modes are `workspace-write` (Au
 Use `/mode` between turns to open a new session with a different access mode. Each mode has
 its own session history. `--add-dir` is available with Ask and Auto. `--schedule` requires GLM Auto.
 
+DSH starts without a model prompt. Each provider remembers its last model and reasoning effort.
+On first use or if that model disappears, DSH selects the first model in the catalog.
+It prefers `medium`, falls back to the middle of the enabled levels and skips effort if unavailable.
+`--resume` and `--last` keep the session's own settings. Explicit `-m` and `--effort` take priority.
+For Qwen, `-m` keeps the other models from `/models` available. Set `QWEN_MODELS` to a comma-separated
+list for services without model discovery.
+
+Between turns, type `/` to see commands for the current provider. Type to filter, move with
+`↑` and `↓`, use `Enter` or a click to select, `Tab` to complete and `Esc` to dismiss.
+
+| Command | Action |
+|---|---|
+| `/provider` or `/executor` | Switch to DeepSeek, GLM or Qwen in a new chat. |
+| `/model` | Switch models in this chat, then optionally choose reasoning effort. |
+| `/effort` | Change reasoning effort for the current model. |
+| `/mode` or `/permissions` | Choose the access mode. Changing it starts a new session. |
+| `/skills` or `$` | Search skills and insert `/name` into the draft. Press `Enter` again to send. |
+| `/status` | Show the provider, model, effort, folder, permissions and session ID. |
+| `/clear` and `/resume` | Start a fresh session or return to an earlier one. |
+| `/update` | Show version and update information. Installation remains manual. |
+
+For example, type `/provider glm`, then `/model glm-5.3` and `/effort low`. A provider switch keeps
+your previous conversation private. Switch back to its provider and access mode and use `/resume`
+to continue it. If the new connection fails, you can keep working in the original chat.
+
+Type `$` after a space to insert a skill within a prompt. The terminal uses the current
+Harness session's skills, including `.agents/skills/<name>/SKILL.md` and
+`.dsh/skills/<name>/SKILL.md` in the project and `~/.agents/skills/<name>/SKILL.md`
+for the user. Skills marked `user-invocable: false` stay out of the menu.
+
 The input stays available while a turn is running. The activity line shows the current phase,
 elapsed time and active tool. The footer shows the model, reasoning effort, folder, access mode
 and current task. Live background commands appear above the input.
@@ -142,13 +172,16 @@ and current task. Live background commands appear above the input.
 | `Alt+Enter` | Insert a newline. Paste also preserves line breaks. |
 
 Your prompts appear on a shaded band. Replies support Markdown tables, quotes and fenced code.
+A blank line separates reply text from reasoning and tool results. When a reply contains
+several reasoning blocks, each appears in its original position. Click a block or use
+`Tab` and `Enter` to expand it.
 Consecutive successful tool calls collapse into a summary. Click to inspect them individually.
 Failed calls and proposed file changes stay visible. A permission request shows the command
 or file contents. Use the arrow keys to select **Allow once** and confirm with `Enter`.
 The initial selection is **Reject**. `Esc` rejects the action. The draft returns after the decision.
 Set `NO_COLOR=1` to remove colors and text styling.
-Sessions and chat settings are stored in `~/.deepseek/cli/` by default. Use `/model` to change the model
-and `/effort` to set reasoning effort when the model supports it. [Chat setup (Russian)](docs/development.md#терминальный-чат)
+Sessions and chat settings are stored in `~/.deepseek/cli/` by default.
+[Chat setup (Russian)](docs/development.md#терминальный-чат)
 
 | DeepSeek | DSH |
 |---|---|
@@ -157,10 +190,11 @@ and `/effort` to set reasoning effort when the model supports it. [Chat setup (R
 
 ## Updates and compatibility
 
-The terminal chat checks `@grigdesk/dsh@latest` in npm in the background. The header links to the
-matching GitHub release when it is newer and has a binary for your platform. Checks use a 20-hour
-cache. Use `dsh chat --no-update-check` to skip a check for a session. To upgrade an npm
-installation, run `npm i -g @grigdesk/dsh@latest`.
+The terminal checks `@grigdesk/dsh@latest` in the background. When a newer stable release
+has a binary for your platform, a welcome card shows both versions, the npm command and
+a link to the GitHub release. During a conversation or in a small terminal, the link stays
+in the header. Checks use a 20-hour cache. Use `dsh chat --no-update-check` to skip a check
+for a session. To upgrade an npm installation, run `npm i -g @grigdesk/dsh@latest`.
 
 GrigDesk uses the npm version and checks its release manifest for platform, architecture,
 minimum server version, and host contract.

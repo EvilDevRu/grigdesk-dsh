@@ -4,23 +4,29 @@ import { isAbsolute, relative, sep } from 'node:path';
 
 import { answerQuestions, permissionPanel, toolDisplay } from './chatActions.ts';
 import { openChatAcp, record, type AcpPeer } from './chatAcp.ts';
+import {
+  configChoice, middleEffort, modelId, readSelection, resolveChatOption, startupEffort, startupModel,
+  writeSelection,
+} from './chatModels.ts';
+import { chatHelp, createChatProfile, type ChatOptions } from './chatProfile.ts';
+import {
+  accessChoices, chooseTarget, modeChoices, modeDetails, providerChoices, providerDetail, type ChatTarget,
+} from './chatProviders.ts';
+import { CREDENTIAL_NAMES } from './credentials.ts';
+import type { MenuOption, SkillCatalog } from './tui/completion.ts';
 import type { Style } from './tui/palette.ts';
 import { elapsedLabel, type ToolBlock } from './tui/screen.ts';
-import { clean } from './tui/text.ts';
-import { createTuiView, type TuiView } from './tui/view.ts';
-import {
-  chatHelp, createChatProfile, type ChatMode, type ChatOptions, type ChatProvider,
-} from './chatProfile.ts';
+import { clean, singleLine } from './tui/text.ts';
+import { createTuiView, type Choice, type TuiView } from './tui/view.ts';
 import { checkChatUpdate, type UpdateTarget } from './updateCheck.ts';
 
-interface Choice<Value extends string = string> {
-  value: Value;
-  name: string;
-}
+export { resolveChatOption } from './chatModels.ts';
 
-interface ConfigChoice {
-  current?: string;
-  choices: Choice[];
+interface ConnectedChat {
+  target: ChatTarget;
+  cancel(): void;
+  close(): Promise<void>;
+  run(): Promise<ChatTarget | undefined>;
 }
 
 export interface TrackedTool {
@@ -33,19 +39,14 @@ const abortOutcome = { outcome: { outcome: 'cancelled' } };
 const modelPhase = 'Ответ модели…';
 /** Фаза после Ctrl+C: Harness закрывает ход не сразу, и строка обязана показать, что отмена принята. */
 const cancelPhase = 'Отмена…';
-const flashModel = '["deepseek-official","deepseek-flash"]';
-const legacyFlash = ['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp']
-  .map((name) => JSON.stringify(['deepseek-official', name]));
-const providerChoices: Choice<ChatProvider>[] = [
-  { value: 'deepseek', name: 'DeepSeek' },
-  { value: 'glm', name: 'GLM (Z.ai)' },
-  { value: 'qwen', name: 'Qwen' },
-];
-const modeChoices: Choice<ChatMode>[] = [
-  { value: 'ask', name: 'Спрашивать' },
-  { value: 'workspace-write', name: 'Авто' },
-  { value: 'read-only', name: 'Только чтение' },
-];
+const effortDetails = new Map([
+  ['default', 'По умолчанию для модели'],
+  ['off', 'Без дополнительных рассуждений'],
+  ['low', 'Для простых задач'],
+  ['medium', 'Умеренная глубина рассуждения'],
+  ['high', 'Для сложных задач'],
+  ['max', 'Максимальная глубина рассуждения'],
+]);
 
 /**
  * Сокращение домашнего пути применяется только в футере. Проверка границы
@@ -92,61 +93,53 @@ async function pick<Value extends string>(
 }
 
 /**
- * Harness отдаёт плоские параметры рассуждения и сгруппированные провайдером
- * модели. Для выбора сохраняем исходные значения ACP, для флагов — имена моделей.
+ * Меню опирается на свежие options ACP. Имя для показа и аргумент команды
+ * разделены, поэтому локализованная подпись не меняет идентификатор модели.
  */
-function configChoice(config: unknown, id: string): ConfigChoice {
-  const option = Array.isArray(config) ? config.map(record).find((item) => item.id === id) : undefined;
-  const choices = Array.isArray(option?.options) ? option.options.map(record).flatMap((item) => (
-    Array.isArray(item.options) ? item.options.map(record) : [item]
-  )) : [];
+function menuOptions(config: unknown, id: string, safe: (text: string) => string): MenuOption[] {
+  const { current, choices } = configChoice(config, id);
 
-  return {
-    current: typeof option?.currentValue === 'string' ? option.currentValue : undefined,
-    choices: choices.flatMap(({ value, name }) => typeof value === 'string'
-      ? [{ value, name: typeof name === 'string' ? name : value }] : []),
-  };
+  return choices.flatMap(({ value, name }) => {
+    const key = id === 'model' ? modelId(value) : value || 'default';
+
+    // Аргумент попадёт в редактируемое поле и историю. Значение с ключом
+    // или управляющими символами нельзя вернуть в команду без искажения.
+    if (!key || singleLine(safe(key)) !== key || /[\u202a-\u202e\u2066-\u2069]/u.test(key)) {
+      return [];
+    }
+
+    const label = singleLine(safe(!name || name === value ? key : name));
+    const detail = id === 'model' ? key : effortDetails.get(key) ?? key;
+
+    return [{
+      value: key, name: label, detail: label === detail ? '' : detail,
+      current: value === current,
+    }];
+  });
 }
 
 /**
- * Значение модели в ACP содержит пару провайдер/модель. Пользовательский флаг
- * также принимает привычный короткий ID без фигурных скобок и префикса.
+ * Через ACP запрашиваем только описания. Имя должно соответствовать синтаксису
+ * /имя в tool-skill, а текст описания не может управлять терминалом.
  */
-function modelId(value: string): string {
-  if (value.startsWith('[')) {
-    try {
-      const pair: unknown = JSON.parse(value);
+async function loadSkills(client: AcpPeer, sessionId: string, safe: (text: string) => string) {
+  const result = await client.request('_grigdesk/terminal/skills', { sessionId }, 8000);
 
-      if (Array.isArray(pair) && typeof pair[1] === 'string') {
-        return pair[1];
-      }
-    } catch {
-      return value;
+  if (!Array.isArray(result.skills)) {
+    throw new Error('Harness не вернул каталог навыков.');
+  }
+
+  const catalog: SkillCatalog = { skills: [], incomplete: result.incomplete === true };
+  for (const { name, description } of result.skills.map(record)) {
+    if (typeof name === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(name) && safe(name) === name) {
+      const text = typeof description === 'string' ? singleLine(safe(description)) : '';
+      const summary = text.replace(/[\u202a-\u202e\u2066-\u2069]/gu, '').replace(/\s+/gu, ' ').trim();
+
+      catalog.skills.push({ name, description: summary });
     }
   }
 
-  return value;
-}
-
-/**
- * Флаг -m и команда /model принимают старые имена Flash из сохранённых команд.
- * Старый ID может остаться в меню как текущая модель сессии даже после снятия с API.
- * Заменяем только официальную пару и только при наличии актуального маршрута.
- */
-export function resolveChatOption(id: string, choices: Choice[], requested: string): string | undefined {
-  const exact = choices.find((item) => item.value === requested || item.name === requested
-    || id === 'model' && modelId(item.value) === requested);
-
-  if (id === 'model' && choices.some((item) => item.value === flashModel)) {
-    const pair = exact?.value ?? (requested.startsWith('[')
-      ? requested : JSON.stringify(['deepseek-official', requested]));
-
-    if (legacyFlash.includes(pair)) {
-      return flashModel;
-    }
-  }
-
-  return exact?.value;
+  return catalog;
 }
 
 /**
@@ -165,19 +158,15 @@ export async function runTerminalChat(
   let exitCode = 0;
   let turn: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let peer: AcpPeer | undefined;
-  let sessionId: string | undefined;
-  let config: unknown;
-  let approvalQueue: Promise<unknown> = Promise.resolve();
-  let credential = '';
+  let activeChat: ConnectedChat | undefined;
   let failure: string | undefined;
-  const tools = new Map<string, Map<string, TrackedTool>>();
-  const thoughts = new Map<string, ToolBlock>();
-  const tasks = new Map<string, string>();
 
-  // Ключ не должен попасть в транскрипт и в сообщение об ошибке, которое пишет сам терминал.
-  const safe = (value: string) => credential
-    ? clean(value).replaceAll(credential, '[ключ скрыт]') : clean(value);
+  // При смене подключения могут одновременно существовать два профиля.
+  // Их ошибки и весь вывод проходят через один фильтр ключей.
+  const secrets = CREDENTIAL_NAMES.map((name) => process.env[name])
+    .filter((key): key is string => Boolean(key)).sort((a, b) => b.length - a.length);
+  const safe = (value: string) => secrets.reduce((text, key) => text.replaceAll(key, '[ключ скрыт]'),
+    clean(value));
   const print = (value: string, style?: Style, literal?: boolean) => view.print(safe(value), style, literal);
 
   /**
@@ -185,9 +174,9 @@ export async function runTerminalChat(
    * отмены закрывает соединение, чтобы следующий запрос не попал в старый ход.
    */
   function interrupt(): void {
-    if (turn && !turn.signal.aborted && peer && sessionId) {
+    if (turn && !turn.signal.aborted && activeChat) {
       turn.abort();
-      peer.notify('session/cancel', { sessionId });
+      activeChat.cancel();
       view.busy(cancelPhase);
       timer = setTimeout(() => {
         exitCode = 130;
@@ -205,25 +194,12 @@ export async function runTerminalChat(
     stop.abort();
   };
 
-  /**
-   * Закончившийся ход не ждёт результата инструмента: при отмене или сбое мост может
-   * не прислать tool/result, и вызов навсегда остался бы «в работе» — вечный «◌» в ленте
-   * и ложная фаза в следующем ходе. Такие вызовы помечаются отменёнными; поздний
-   * результат инструмента всё равно перезапишет статус.
-   */
-  function cancelPendingTools(): void {
-    for (const tracked of tools.get(sessionId ?? '')?.values() ?? []) {
-      if (!finishedTool(tracked.event)) {
-        tracked.event = { ...tracked.event, status: 'cancelled' };
-        view.tool(toolDisplay(tracked.event, safe), tracked.block);
-      }
-    }
-  }
   process.on('SIGINT', interrupt);
   process.once('SIGTERM', terminate);
   view = createTuiView({
     stdin: process.stdin, stdout: process.stdout, signal: stop.signal, onInterrupt: interrupt,
-    title: 'Терминальный чат',
+    redact: safe,
+    title: 'Терминальный чат', version: updateTarget?.binaryVersion, noUpdateCheck: options.noUpdateCheck,
   });
 
   if (updateTarget && !options.noUpdateCheck) {
@@ -231,52 +207,49 @@ export async function runTerminalChat(
   }
 
   try {
-    options = { ...options, cwd: await realpath(options.cwd) };
-    const provider = options.provider ?? await pick(view, 'Поставщик модели', providerChoices);
+    let target = await chooseTarget(view, { ...options, cwd: await realpath(options.cwd) });
 
-    if (!provider) {
-      return 0;
-    }
-
-    const modes = modeChoices.filter(({ value }) => {
-      if (options.schedule) {
-        return value === 'workspace-write';
-      }
-      if (value === 'read-only') {
-        return !options.writableRoots?.length;
+    while (!stop.signal.aborted && target) {
+      view.commands(null);
+      view.busy('Подключение…');
+      // У --schedule допустим только один профиль. При /clear его планировщик
+      // должен завершиться до запуска нового процесса в той же папке.
+      if (activeChat && target.schedule) {
+        await activeChat.close();
+        activeChat = undefined;
+        view.clear();
       }
 
-      return value !== 'ask' || provider === 'glm';
-    });
-    let mode = options.mode ?? await pick(view, 'Доступ к файлам', modes);
+      const previous: ConnectedChat | undefined = activeChat;
+      try {
+        activeChat = await connect(target);
+      } catch (error) {
+        if (!previous || stop.signal.aborted) {
+          throw error;
+        }
 
-    if (!mode) {
-      return 0;
-    }
-
-    if (provider === 'glm' && !options.glmMode && process.env.ZAI_API_KEY && process.env.ZAI_CODING_API_KEY) {
-      options.glmMode = await pick(view, 'Подключение GLM', [
-        { value: 'api', name: 'Z.ai API' },
-        { value: 'coding-plan', name: 'Z.ai Coding Plan' },
-      ] as const);
-      if (!options.glmMode) {
-        return 0;
+        print(`Не удалось переключиться · ${(error as Error).message}`, 'error', true);
+        view.note('Текущая сессия сохранена.');
+        activeChat = previous;
       }
-    }
 
-    if (provider === 'qwen'
-      && !options.qwenService && !options.grigdeskQwenService && !process.env.QWEN_BASE_URL) {
-      options.qwenService = await pick(view, 'Подключение Qwen', [
-        { value: 'model-studio', name: 'Alibaba Model Studio' },
-        { value: 'token-plan', name: 'QwenCloud Token Plan' },
-      ] as const);
-      if (!options.qwenService) {
-        return 0;
+      if (previous && activeChat !== previous) {
+        const changed = previous.target.provider !== target.provider;
+        await previous.close();
+        if (changed || previous.target.mode === target.mode) {
+          view.clear(changed);
+        }
+        if (changed) {
+          const { provider } = target;
+          const label = providerChoices.find(({ value }) => value === provider)!.name;
+
+          view.note(`Исполнитель · ${label} · новый чат. Вернуться можно через /provider и /resume.`);
+        } else if (previous.target.mode !== target.mode) {
+          view.note('Режим доступа изменён · открыта новая сессия.');
+        }
       }
-    }
 
-    while (!stop.signal.aborted && mode) {
-      mode = await runProfile(provider, mode, modes);
+      target = await activeChat.run();
     }
   } catch (error) {
     if (!stop.signal.aborted) {
@@ -289,53 +262,112 @@ export async function runTerminalChat(
     stop.abort();
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', terminate);
+    await activeChat?.close();
   }
 
   return exitCode;
 
   /**
-   * Режим определяет домашний каталог сессий и политику процесса. При смене
-   * закрываем старый ACP и его профиль до открытия новой сессии, даже при отказе.
+   * Старый процесс остаётся доступен, пока новый не подтвердит сессию и модель.
+   * Вызовы, разрешения, инструменты и настройки принадлежат только своему ACP.
    */
-  async function runProfile(
-    provider: ChatProvider, mode: ChatMode, modes: Choice<ChatMode>[],
-  ): Promise<ChatMode | undefined> {
-    sessionId = undefined;
-    config = undefined;
-    tools.clear();
-    tasks.clear();
-    thoughts.clear();
-    view.task('');
-    view.jobs([]);
-    const profile = await createChatProfile(options, provider, mode, stop.signal);
-    credential = profile.credential;
-    const connection = providerChoices.find(({ value }) => value === provider)!.name;
+  async function connect(options: ChatTarget): Promise<ConnectedChat> {
+    const { provider, mode } = options;
+    const modes = accessChoices(options, provider);
+    const choices = await Promise.all(providerChoices.map(async (choice) => ({
+      ...choice, saved: await readSelection(choice.value),
+    })));
+    const { saved, name: connection } = choices.find((item) => item.value === provider)!;
+    const profile = await createChatProfile(options, provider, mode, stop.signal, saved.model);
+    let peer: AcpPeer | undefined;
+    let sessionId: string | undefined;
+    let config: unknown;
+    let approvalQueue: Promise<unknown> = Promise.resolve();
+    const tools = new Map<string, Map<string, TrackedTool>>();
+    const tasks = new Map<string, string>();
+
+    /**
+     * Закончившийся ход не ждёт результата инструмента: при отмене или сбое мост может
+     * не прислать tool/result, и вызов навсегда остался бы «в работе» — вечный «◌» в ленте
+     * и ложная фаза в следующем ходе. Такие вызовы помечаются отменёнными; поздний
+     * результат инструмента всё равно перезапишет статус.
+     */
+    function cancelPendingTools(): void {
+      for (const tracked of tools.get(sessionId ?? '')?.values() ?? []) {
+        if (!finishedTool(tracked.event)) {
+          tracked.event = { ...tracked.event, status: 'cancelled' };
+          view.tool(toolDisplay(tracked.event, safe), tracked.block);
+        }
+      }
+    }
+
     const jobs = new Map<string, string>();
     const access = modeChoices.find(({ value }) => value === mode)!.name;
 
     /**
-     * Футер берёт модель и уровень рассуждения из текущей конфигурации ACP.
-     * Команда статуса дополнительно показывает название подключения.
+     * Строка состояния и меню показывают только подтверждённые параметры ACP.
+     * Во время подключения сохраняем настройки предыдущего чата до смены сессии.
      */
     function updateStatus(): string {
       const model = configChoice(config, 'model').current;
       const effort = configChoice(config, 'reasoning_effort').current;
-      const title = [connection, model && modelId(model), effort].filter(Boolean).join(' · ');
+      const level = effort === '' ? 'default' : effort;
+      const name = model ? connection + ' · ' + modelId(model) : connection;
+      const title = level ? name + ' · ' + level : name;
+
+      if (activeChat?.target !== options) {
+        return title;
+      }
 
       view.status({
+        provider: model ? connection : undefined,
         model: safe(model ? modelId(model) : connection),
-        effort: effort ? safe(effort) : undefined,
+        effort: level ? safe(level) : undefined,
         directory: safe(displayDirectory(options.cwd)),
         access,
       });
 
+      const active = peer;
+      const id = sessionId;
+
+      if (active && id) {
+        view.commands({
+          glm: provider === 'glm',
+          provider: choices.map(({ value, name, saved }) => ({
+            value, name, current: value === provider,
+            detail: safe(providerDetail(value, value === provider && model
+              ? { model: modelId(model), effort } : saved)),
+          })),
+          model: menuOptions(config, 'model', safe),
+          effort: menuOptions(config, 'reasoning_effort', safe),
+          mode: modes.map((choice) => ({
+            ...choice, current: choice.value === mode, detail: modeDetails[choice.value],
+          })),
+          skills: () => loadSkills(active, id, safe),
+        });
+      }
+
       return title;
+    }
+
+    const close = () => void peer?.close();
+
+    /**
+     * Закрываем и неуспешный запуск. Перед остановкой снимаем привязку
+     * сессии, чтобы запоздалое событие не изменило новый экран.
+     */
+    async function dispose(): Promise<void> {
+      stop.signal.removeEventListener('abort', close);
+      sessionId = undefined;
+      try {
+        await peer?.close();
+      } finally {
+        await profile.cleanup();
+      }
     }
 
     try {
       stop.signal.throwIfAborted();
-      updateStatus();
-      view.busy('Подключение…');
       const client = openChatAcp({
         command: process.execPath, args: [...launcher, ...profile.args], cwd: options.cwd, env: profile.env,
         update: ({ sessionId: incoming, update: payload }) => {
@@ -373,23 +405,12 @@ export async function runTerminalChat(
 
               view.busy(safe(toolPhase(tracked)), count + detail);
             }
-          } else if (update.sessionUpdate === 'agent_thought_chunk' && typeof content.text === 'string'
-            && clean(content.text).trim()) {
-            // Мост присылает размышление одним куском после фиксации сообщения;
-            // потоковый мост дописывает тот же блок по идентификатору сообщения.
-            const key = typeof update.messageId === 'string' ? update.messageId : '';
-            const previous = thoughts.get(key);
-            const block = view.tool({
-              name: 'Размышление', command: '', status: '',
-              // Ключ может пересекать границу двух фрагментов одного сообщения.
-              output: safe((previous?.tool.output ?? '') + content.text),
-            }, previous);
-
-            thoughts.set(key, block);
-          } else if (update.sessionUpdate === 'agent_message_chunk' && typeof content.text === 'string') {
+          } else if ((update.sessionUpdate === 'agent_thought_chunk'
+            || update.sessionUpdate === 'agent_message_chunk') && typeof content.text === 'string') {
             const messageId = typeof update.messageId === 'string' ? update.messageId : undefined;
+            const kind = update.sessionUpdate === 'agent_thought_chunk' ? 'thought' : 'text';
 
-            view.stream(safe(content.text), messageId);
+            view.stream(content.text, messageId, kind);
           } else if (update.sessionUpdate === 'user_message_chunk'
             && !turn && typeof content.text === 'string') {
             // Собственный запрос уже показан при отправке. Здесь отображается история при resume.
@@ -474,144 +495,211 @@ export async function runTerminalChat(
         },
       });
       peer = client;
-      const close = () => void client.close();
       stop.signal.addEventListener('abort', close, { once: true });
 
-      try {
-        const init = await client.request('initialize', {
-          protocolVersion: 1, clientCapabilities: {},
-        }, 90000);
+      const init = await client.request('initialize', {
+        protocolVersion: 1, clientCapabilities: {},
+      }, 90000);
 
-        if (init.protocolVersion !== 1) {
-          throw new Error('Harness вернул неподдерживаемую версию ACP.');
-        }
+      if (init.protocolVersion !== 1) {
+        throw new Error('Harness вернул неподдерживаемую версию ACP.');
+      }
 
-        const workspace = { cwd: options.cwd, mcpServers: [] };
+      const workspace = { cwd: options.cwd, mcpServers: [] };
 
-        /**
-         * Новый процесс обязан подтвердить установку проверки до первого хода.
-         * При продолжении сессии проверяем также сохранённые права этой сессии.
-         */
-        async function ready(id: string): Promise<void> {
-          if (options.schedule || mode === 'ask') {
-            const result = await client.request('_grigdesk/terminal/ready', { sessionId: id });
+      /**
+       * Новый процесс обязан подтвердить установку проверки до первого хода.
+       * При продолжении сессии проверяем также сохранённые права этой сессии.
+       */
+      async function ready(id: string): Promise<void> {
+        if (options.schedule || mode === 'ask') {
+          const result = await client.request('_grigdesk/terminal/ready', { sessionId: id });
 
-            if (mode === 'ask' && result.askBeforeChanges !== true) {
-              throw new Error('Harness не подтвердил режим «Спрашивать».');
-            }
+          if (mode === 'ask' && result.askBeforeChanges !== true) {
+            throw new Error('Harness не подтвердил режим «Спрашивать».');
           }
         }
+      }
 
-        /**
-         * Продолжение выбирает только сессии этой рабочей папки. При отказе
-         * открыть другую сессию текущая привязка и её параметры сохраняются.
-         */
-        async function resume(id: string): Promise<void> {
-          const previous = sessionId;
-          const previousConfig = config;
-          sessionId = id;
+      /**
+       * Продолжение выбирает только сессии этой рабочей папки. При отказе
+       * открыть другую сессию текущая привязка и её параметры сохраняются.
+       */
+      async function resume(id: string): Promise<void> {
+        const previous = sessionId;
+        const previousConfig = config;
+        sessionId = id;
 
-          try {
-            const resumed = await client.request('session/resume', { ...workspace, sessionId: id });
-            await ready(id);
-            config = resumed.configOptions;
+        try {
+          const resumed = await client.request('session/resume', { ...workspace, sessionId: id });
+          await ready(id);
+          config = resumed.configOptions;
 
-            const { current, choices } = configChoice(config, 'model');
+          const { current, choices } = configChoice(config, 'model');
 
-            if ((previous || !options.model) && current && legacyFlash.includes(current)
-              && choices.some((item) => item.value === flashModel)) {
-              await selectConfig('model', 'Модель', flashModel);
-            }
-          } catch (error) {
-            sessionId = previous;
-            config = previousConfig;
-            view.task(previous ? tasks.get(previous) ?? '' : '');
-            throw error;
+          const migrated = current && resolveChatOption('model', choices, current);
+
+          if ((previous || !options.model) && migrated && migrated !== current) {
+            await selectConfig('model', 'Модель', migrated);
           }
-
-          if (previous && previous !== id) {
-            await client.request('session/close', { sessionId: previous }, 5000);
-            tools.delete(previous);
-            thoughts.clear();
-            jobs.clear();
-            view.jobs([]);
-          }
-
-          view.task(tasks.get(id) ?? '');
-          view.note('Сессия продолжена.');
+        } catch (error) {
+          sessionId = previous;
+          config = previousConfig;
+          view.task(previous ? tasks.get(previous) ?? '' : '');
+          throw error;
         }
 
-        /**
-         * Каталог параметров принадлежит Harness. После смены модели он заново
-         * сообщает допустимые уровни рассуждения и выбранное значение.
-         */
-        async function selectConfig(id: string, label: string, requested?: string): Promise<string> {
-          const { current, choices } = configChoice(config, id);
-
-          if (choices.length === 0) {
-            throw new Error(`Harness не предоставил настройку «${label}» для этой сессии.`);
-          }
-
-          const value = requested !== undefined ? resolveChatOption(id, choices, requested)
-            : await pick(view, label, choices, current);
-
-          if (value === undefined && requested !== undefined) {
-            throw new Error(`Недоступное значение «${requested}» для настройки «${label}».`);
-          }
-
-          if (value !== undefined && value !== current) {
-            const next = await client.request('session/set_config_option', {
-              sessionId, configId: id, value,
-            });
-            config = next.configOptions;
-          }
-
-          const selected = configChoice(config, id).current;
-
-          updateStatus();
-
-          return id === 'model' && selected ? modelId(selected) : selected ?? 'по умолчанию';
+        if (previous && previous !== id) {
+          await client.request('session/close', { sessionId: previous }, 5000);
+          tools.delete(previous);
+          jobs.clear();
+          view.jobs([]);
         }
 
-        const availableSessions = async () => {
-          const { sessions } = await client.request('session/list', { cwd: options.cwd });
+        view.task(tasks.get(id) ?? '');
+        view.note('Сессия продолжена.');
+      }
 
-          return Array.isArray(sessions) ? sessions.map(record).flatMap(({ sessionId }) => (
-            typeof sessionId === 'string' ? [{ value: sessionId, name: sessionId }] : []
-          )) : [];
-        };
+      /**
+       * Каталог параметров принадлежит Harness. После смены модели он заново
+       * сообщает допустимые уровни рассуждения и выбранное значение.
+       */
+      async function selectConfig(id: string, label: string, requested?: string): Promise<string> {
+        const { current, choices } = configChoice(config, id);
 
-        if (options.last || options.resume) {
-          const target = options.resume ?? (await availableSessions())[0]?.value;
+        if (choices.length === 0) {
+          throw new Error(`Harness не предоставил настройку «${label}» для этой сессии.`);
+        }
 
-          if (!target) {
-            throw new Error('Для этой папки, поставщика и режима пока нет сессий.');
+        const value = requested !== undefined ? resolveChatOption(id, choices, requested)
+          : await pick(view, label, choices, current);
+
+        if (value === undefined && requested !== undefined) {
+          throw new Error(`Недоступное значение «${requested}» для настройки «${label}».`);
+        }
+
+        if (value !== undefined && value !== current) {
+          const next = await client.request('session/set_config_option', {
+            sessionId, configId: id, value,
+          });
+
+          if (configChoice(next.configOptions, id).current !== value) {
+            throw new Error(`Harness не подтвердил изменение настройки «${label}».`);
           }
 
-          await resume(target);
-        } else {
-          const created = await client.request('session/new', workspace, 90000);
-
-          if (typeof created.sessionId !== 'string' || !created.sessionId) {
-            throw new Error('Harness не вернул идентификатор сессии.');
-          }
-
-          sessionId = created.sessionId;
-          config = created.configOptions;
-          await ready(sessionId);
+          config = next.configOptions;
         }
 
-        if (options.model) {
-          await selectConfig('model', 'Модель', options.model);
-        } else if (!options.resume && !options.last && configChoice(config, 'model').choices.length > 1) {
-          await selectConfig('model', 'Модель');
-        }
-
-        if (options.effort) {
-          await selectConfig('reasoning_effort', 'Уровень рассуждения', options.effort);
-        }
+        const selected = configChoice(config, id).current;
 
         updateStatus();
+
+        return id === 'model' && selected ? modelId(selected) : selected || 'по умолчанию';
+      }
+
+      const availableSessions = async () => {
+        const { sessions } = await client.request('session/list', { cwd: options.cwd });
+
+        return Array.isArray(sessions) ? sessions.map(record).flatMap(({ sessionId }) => (
+          typeof sessionId === 'string' ? [{ value: sessionId, name: sessionId }] : []
+        )) : [];
+      };
+
+      if (options.last || options.resume) {
+        const target = options.resume ?? (await availableSessions())[0]?.value;
+
+        if (!target) {
+          throw new Error('Для этой папки, поставщика и режима пока нет сессий.');
+        }
+
+        await resume(target);
+      } else {
+        const created = await client.request('session/new', workspace, 90000);
+
+        if (typeof created.sessionId !== 'string' || !created.sessionId) {
+          throw new Error('Harness не вернул идентификатор сессии.');
+        }
+
+        sessionId = created.sessionId;
+        config = created.configOptions;
+        await ready(sessionId);
+      }
+
+      /**
+       * Запоминаем только значения, которые вернул Harness. Ошибка записи
+       * не отменяет выбор в уже работающем чате и не раскрывает путь к файлу.
+       */
+      async function remember(): Promise<void> {
+        const current = configChoice(config, 'model').current;
+        const effort = configChoice(config, 'reasoning_effort').current;
+
+        if (!current) {
+          return;
+        }
+
+        const model = modelId(current);
+        if (!model || singleLine(safe(model)) !== model || effort && singleLine(safe(effort)) !== effort
+          || saved.model === model && saved.effort === effort) {
+          return;
+        }
+
+        try {
+          await writeSelection(provider, { model, effort });
+          saved.model = model;
+          saved.effort = effort;
+        } catch {
+          view.note('Не удалось запомнить модель и уровень для следующего запуска.');
+        }
+      }
+
+      /**
+       * В каталоге новой модели могут исчезнуть некоторые уровни. При ручном
+       * переключении сохраняем прежний уровень, только если он всё ещё доступен.
+       */
+      async function changeModel(arg?: string): Promise<void> {
+        const before = configChoice(config, 'model').current;
+        const effort = configChoice(config, 'reasoning_effort').current;
+        const name = await selectConfig('model', 'Модель', arg);
+
+        if (before !== configChoice(config, 'model').current) {
+          const { choices } = configChoice(config, 'reasoning_effort');
+          const next = choices.some(({ value }) => value === effort) ? effort : middleEffort(choices);
+          if (next !== undefined) {
+            await selectConfig('reasoning_effort', 'Уровень рассуждения', next);
+          }
+        }
+
+        await remember();
+        print(`Модель · ${name}`);
+      }
+
+      // При старте нет интерактивного выбора модели. Уровни запрашиваем
+      // после применения модели, когда известен её фактический каталог.
+      const resumed = Boolean(options.resume || options.last);
+      const model = startupModel(config, options, saved, resumed);
+      if (model !== undefined) {
+        await selectConfig('model', 'Модель', model);
+      }
+      const effort = startupEffort(config, options, saved, resumed);
+      if (effort !== undefined) {
+        await selectConfig('reasoning_effort', 'Уровень рассуждения', effort);
+      }
+      stop.signal.throwIfAborted();
+      await remember();
+
+      return {
+        target: options, close: dispose, run,
+        cancel: () => client.notify('session/cancel', { sessionId }),
+      };
+
+      /**
+       * Смена модели не прерывает чат. Для другого исполнителя, режима
+       * или нового чата управление возвращается циклу подключения.
+       */
+      async function run(): Promise<ChatTarget | undefined> {
+        updateStatus();
+        view.task(tasks.get(sessionId ?? '') ?? '');
+        view.jobs([...jobs.values()]);
         view.busy(null);
 
         while (!stop.signal.aborted) {
@@ -625,37 +713,68 @@ export async function runTerminalChat(
                 break;
               case '/exit':
                 return;
+              case '/provider':
+              case '/executor': {
+                const next = arg ? providerChoices.find(({ value }) => value === arg)?.value
+                  : await pick(view, 'Исполнитель · новый чат', providerChoices, provider);
+
+                if (!next) {
+                  print('Доступные исполнители · ' + providerChoices.map(({ value }) => value).join(', '),
+                    'warning');
+                } else if (next === provider) {
+                  view.note('Текущий исполнитель · ' + connection);
+                } else if (view.hasQueue()) {
+                  print('Перед сменой исполнителя верните сообщения из очереди стрелкой ↑.', 'warning');
+                } else {
+                  const target = await chooseTarget(view, options, next);
+                  if (target) {
+                    return target;
+                  }
+                }
+
+                break;
+              }
+              case '/clear':
+              case '/permissions':
               case '/mode': {
-                const target = arg ? modes.find(({ value }) => value === arg)?.value
+                const fresh = command === '/clear';
+                const target = fresh ? mode : arg ? modes.find(({ value }) => value === arg)?.value
                   : await pick(view, 'Режим доступа · смена откроет новую сессию', modes, mode);
 
                 if (!target) {
                   print('Доступные режимы · ' + modes.map(({ value }) => value).join(', '), 'warning');
-                } else if (target !== mode) {
+                } else if (target !== mode || fresh) {
                   const current = configChoice(config, 'model').current;
 
-                  options = {
+                  return {
                     ...options, resume: undefined, last: false, mode: target,
                     model: current ? modelId(current) : options.model,
                     effort: configChoice(config, 'reasoning_effort').current,
                   };
-                  view.note('Смена режима · открываю новую сессию.');
-                  return target;
                 }
 
                 break;
               }
               case '/model':
-                print(`Модель · ${await selectConfig('model', 'Модель', arg)}`);
+              case '/models':
+                await changeModel(arg);
                 break;
               case '/effort': {
                 const effort = await selectConfig('reasoning_effort', 'Уровень рассуждения', arg);
 
+                await remember();
                 print(`Уровень рассуждения · ${effort}`);
                 break;
               }
               case '/status':
                 print(`${updateStatus()}\n${access} · ${options.cwd}\nСессия ${sessionId}`);
+                break;
+              case '/update':
+                view.showUpdate();
+                break;
+              case '/skills':
+              case '/skill':
+                view.note('Для выбора навыка введите $ и начните набирать имя.');
                 break;
               case '?':
               case '/help':
@@ -674,6 +793,7 @@ export async function runTerminalChat(
                 if (target && target !== sessionId) {
                   await resume(target);
                   updateStatus();
+                  await remember();
                 }
 
                 break;
@@ -738,13 +858,10 @@ export async function runTerminalChat(
             }
           }
         }
-      } finally {
-        stop.signal.removeEventListener('abort', close);
-        await client.close();
-        peer = undefined;
       }
-    } finally {
-      await profile.cleanup();
+    } catch (error) {
+      await dispose();
+      throw error;
     }
   }
 }

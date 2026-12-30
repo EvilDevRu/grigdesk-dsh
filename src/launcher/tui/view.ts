@@ -4,7 +4,10 @@
  */
 import type { ReadStream, WriteStream } from 'node:tty';
 
-import type { UpdateNotice } from '../updateCheck.ts';
+import { updateCommand, type UpdateNotice } from '../updateCheck.ts';
+import {
+  applyItem, buildMenu, isChatCommand, menuToken, navigate, type CommandCatalog, type SkillCatalog,
+} from './completion.ts';
 import { createPanel, type Decision, type Interaction, type Panel } from './interaction.ts';
 import { KeyDecoder, type Key } from './keys.ts';
 import type { Style } from './palette.ts';
@@ -21,7 +24,7 @@ export interface Choice<Value extends string = string> {
 
 export interface TuiView {
   print(text: string, style?: Style, literal?: boolean): void;
-  stream(text: string, messageId?: string): void;
+  stream(text: string, messageId?: string, kind?: 'text' | 'thought'): void;
   note(text: string): void;
   tool(tool: Tool, block?: ToolBlock): ToolBlock;
   status(value: ChatStatus): void;
@@ -33,6 +36,10 @@ export interface TuiView {
   interact(spec: Interaction, signal: AbortSignal): Promise<Decision>;
   hint(text: string): void;
   updateNotice(notice: UpdateNotice | null): void;
+  showUpdate(): void;
+  commands(catalog: CommandCatalog | null): void;
+  hasQueue(): boolean;
+  clear(resetHistory?: boolean): void;
   ask(prompt: string, signal?: AbortSignal, style?: Style): Promise<string>;
   /** Esc возвращает текущее значение, если оно задано. */
   pick<Value extends string>(
@@ -73,11 +80,16 @@ export function createTuiView(options: {
   signal: AbortSignal;
   onInterrupt(): void;
   title?: string;
+  version?: string;
+  noUpdateCheck?: boolean;
   color?: boolean;
+  redact?: (value: string) => string;
 }): TuiView {
   const { stdin, stdout } = options;
+  const redact = options.redact ?? clean;
   const decoder = new KeyDecoder();
   const model = createScreen(options.title);
+  model.version = options.version;
   model.editing = false;
   model.color &&= options.color !== false;
 
@@ -87,9 +99,12 @@ export function createTuiView(options: {
   let drawnModal: Modal | null = null;
   let scheduled = false;
   let closed = false;
-  let streaming = false;
-  let streamingId: string | undefined;
+  let streaming: { messageId?: string; thought?: ToolBlock } | undefined;
   let modal: Modal | null = null;
+  let catalog: CommandCatalog | null = null;
+  let skillRequest: Promise<SkillCatalog> | undefined;
+  let skills: SkillCatalog | 'error' | 'loading' = 'loading';
+  let offerEffort: string | undefined;
   let waiter: InputWaiter | null = null;
   let decision: PanelWaiter | null = null;
   let drawnPanel: Panel | null = null;
@@ -199,6 +214,10 @@ export function createTuiView(options: {
       return;
     }
 
+    if (model.menu && menuKey(key)) {
+      return;
+    }
+
     if (key.kind === 'pageUp' || key.kind === 'pageDown') {
       scroll((key.kind === 'pageUp' ? -1 : 1) * (frame?.history.page || 1));
 
@@ -218,6 +237,7 @@ export function createTuiView(options: {
         if (row && key.column <= width) {
           model.toolFocus = null;
           model.caret = caretAt(row, key.column);
+          refreshMenu();
         }
       }
 
@@ -252,7 +272,113 @@ export function createTuiView(options: {
 
     if (waiter || model.running) {
       inputKey(key);
+      refreshMenu();
     }
+  }
+
+  /**
+   * Новый запрос навыков принадлежит открытому меню. Запоздалый ответ
+   * после Escape, смены сессии или выхода не может вернуть старый список.
+   */
+  function closeMenu(): void {
+    model.menu = null;
+    skillRequest = undefined;
+    skills = 'loading';
+  }
+
+  /**
+   * Фильтруем сразу после ввода каждой клавиши, даже если стрелки и Enter
+   * пришли одним пакетом. Отрисовка не ждёт ответа на запрос каталога.
+   */
+  function refreshMenu(keepSelection = false): void {
+    const token = catalog && waiter && !waiter.prompt && !model.running && !model.panel && !modal
+      ? menuToken(model.input, model.caret) : null;
+
+    if (!catalog || !token) {
+      closeMenu();
+      return;
+    }
+
+    // Быстрый список команд может прийти до навыков. После загрузки выбираем
+    // лучшее совпадение, если пользователь ещё не перешёл на другую строку.
+    const previous = keepSelection && model.menu?.navigated && model.menu.items[model.menu.selected];
+    const next = buildMenu(token, catalog, skills, Boolean(model.update));
+
+    if (previous) {
+      const index = next.items.findIndex((entry) =>
+        entry.action === previous.action && entry.value === previous.value);
+
+      if (index >= 0) {
+        next.selected = index;
+        next.navigated = true;
+      }
+    }
+    model.menu = next;
+    model.toolFocus = null;
+
+    if (!skillRequest && (token.scope === 'skills' || token.scope === 'commands' && token.query)) {
+      const request = catalog.skills();
+      skillRequest = request;
+      void request.catch(() => 'error' as const).then((result) => {
+        if (skillRequest === request && !closed) {
+          skills = result;
+          refreshMenu(true);
+          schedule();
+        }
+      });
+    }
+  }
+
+  /**
+   * Навигация в меню приоритетнее истории и раскрытия действий. Только
+   * команды и готовые настройки можно выполнить одним Enter или кликом.
+   */
+  function menuKey(key: Key): boolean {
+    const menu = model.menu!;
+    const empty = menu.scope !== 'commands' && /^\/\S+ +$/u.test(model.input);
+
+    if (key.kind === 'ctrl' && key.key === 'escape') {
+      closeMenu();
+      if (model.input === '/' || empty) {
+        setInput(model, '');
+      }
+      return true;
+    }
+
+    // В частности, /model после выбора модели начинает новую команду,
+    // даже если автоматически открылась подсказка /effort.
+    if (empty && (key.kind === 'text' || key.kind === 'paste') && key.value.startsWith('/')) {
+      setInput(model, '');
+      return false;
+    }
+
+    // Устаревший ID модели может не совпасть с пунктом списка. Прямой
+    // аргумент по-прежнему проверяет selectConfig, включая псевдонимы Flash.
+    if (key.kind === 'enter' && !menu.items.length && menu.scope !== 'commands'
+      && menu.scope !== 'skills' && /^\/\S+ +\S/u.test(model.input)) {
+      return false;
+    }
+
+    const action = navigate(menu, key, frame?.menu);
+    if (action !== 'apply') {
+      return Boolean(action);
+    }
+
+    const result = applyItem(menu, key.kind === 'tab');
+    if (result) {
+      if (result.run && menu.scope === 'model' && model.input.trim() === '/model') {
+        offerEffort = menu.items[menu.selected]!.value;
+      }
+
+      historyIndex = -1;
+      setInput(model, result.input, result.caret);
+      if (result.run) {
+        submit();
+      } else {
+        refreshMenu();
+      }
+    }
+    return true;
   }
 
   /**
@@ -672,6 +798,7 @@ export function createTuiView(options: {
   function takeInput(): InputWaiter | null {
     const pending = waiter;
 
+    closeMenu();
     waiter = null;
     pending?.signal?.removeEventListener('abort', onWaiterAbort);
     setInput(model, '');
@@ -693,7 +820,7 @@ export function createTuiView(options: {
       if (value === '/stop') {
         setInput(model, '');
         options.onInterrupt();
-      } else if (/^\/(?:mode|model|effort|resume|status|help|exit|goal|plan)(?:\s|$)/u.test(value)) {
+      } else if (value.startsWith('/') && isChatCommand(value.slice(1).split(/\s/u)[0]!)) {
         model.hint = 'Команды доступны после завершения хода. Esc остановить';
       } else if (value) {
         model.queue.push(value);
@@ -754,9 +881,18 @@ export function createTuiView(options: {
     model.prompt = prefix;
     model.editing = true;
 
+    // Уровни могут измениться после смены модели. Предлагаем второй шаг
+    // лишь после подтверждения выбора самим Harness, не трогая прямой /model ID.
+    if (!prompt && offerEffort && !model.input && catalog && catalog.effort.length > 1
+      && catalog.model.some((entry) => entry.current && entry.value === offerEffort)) {
+      setInput(model, '/effort ');
+    }
+    offerEffort = undefined;
+
     return new Promise((resolve, reject) => {
       waiter = { resolve, reject, prompt, signal };
       signal?.addEventListener('abort', onWaiterAbort, { once: true });
+      refreshMenu();
       schedule();
     });
   }
@@ -790,7 +926,7 @@ export function createTuiView(options: {
    * Вывод отдельного события заканчивает предыдущий поток ответа.
    */
   function add(text: string, style: Style = 'normal', literal = false): void {
-    streaming = false;
+    streaming = undefined;
     append(model, text, style, literal);
     schedule();
   }
@@ -839,12 +975,52 @@ export function createTuiView(options: {
     } else {
       block = { tool, expanded: false };
       model.entries.push(block);
-      streaming = false;
+      streaming = undefined;
     }
 
     schedule();
 
     return block;
+  }
+
+  /**
+   * ACP может чередовать текст и размышления с одним и тем же messageId.
+   * Дополняем только соседние фрагменты одного вида, включая отдельные пробелы
+   * и переводы строк. Фильтр ключей применяется и на границе фрагментов.
+   */
+  function stream(text: string, messageId?: string, kind: 'text' | 'thought' = 'text'): void {
+    const previous = streaming?.messageId === messageId ? streaming : undefined;
+    const part = clean(text);
+
+    if (!part) {
+      return;
+    }
+
+    if (kind === 'thought') {
+      const block = previous?.thought;
+      if (!block && !part.trim()) {
+        return;
+      }
+
+      const thought = showTool({
+        name: 'Размышление',
+        command: '',
+        status: '',
+        output: redact((block?.tool.output ?? '') + part),
+      }, block);
+
+      streaming = { messageId, thought };
+      return;
+    }
+
+    if (previous && !previous.thought) {
+      amend(model, part, redact);
+    } else {
+      append(model, redact(part));
+      streaming = { messageId };
+    }
+
+    schedule();
   }
 
   /**
@@ -889,17 +1065,7 @@ export function createTuiView(options: {
 
   return {
     print: add,
-    stream: (text, messageId) => {
-      if (streaming && streamingId === messageId) {
-        amend(model, text);
-      } else if (clean(text)) {
-        append(model, text);
-        streaming = true;
-        streamingId = messageId;
-      }
-
-      schedule();
-    },
+    stream,
     note: (text) => add(text, 'dim'),
     tool: showTool,
     status: (value) => {
@@ -935,6 +1101,49 @@ export function createTuiView(options: {
     },
     updateNotice: (notice) => {
       model.update = notice;
+      if (model.menu) {
+        refreshMenu(true);
+      }
+      schedule();
+    },
+    showUpdate: () => {
+      const versionLabel = model.version ? 'DSH v' + model.version + ' · ' : '';
+
+      if (model.update) {
+        const { version, href } = model.update;
+
+        const title = `**${versionLabel}Доступна версия ${version}**`;
+
+        add(`${title}\n\nОбновить через npm\n\n    ${updateCommand}\n\n${href}`);
+      } else {
+        const message = options.noUpdateCheck ? 'Проверка отключена флагом --no-update-check.'
+          : 'Нет уведомления о новой версии.';
+
+        add(versionLabel + message, 'dim');
+      }
+    },
+    commands: (next) => {
+      catalog = next;
+      if (!next) {
+        offerEffort = undefined;
+      }
+      if (model.menu) {
+        closeMenu();
+        refreshMenu();
+        schedule();
+      }
+    },
+    hasQueue: () => model.queue.length > 0,
+    clear: (resetHistory = false) => {
+      if (resetHistory) {
+        history.length = 0;
+        historyIndex = -1;
+      }
+
+      model.entries.length = 0;
+      model.scroll = null;
+      model.toolFocus = null;
+      streaming = undefined;
       schedule();
     },
     ask: (prompt, signal, style) => askRaw(prompt, '› ', signal, style),

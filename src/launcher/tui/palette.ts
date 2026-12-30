@@ -32,6 +32,8 @@ const tones = {
   error: foreground('error'),
   warning: foreground('warning'),
   selected: '1;' + foreground('accent'),
+  choice: '1;38;2;8;24;42',
+  choiceDetail: '38;2;11;32;52',
 };
 
 const backgrounds = {
@@ -41,6 +43,7 @@ const backgrounds = {
   added: '16;41;29',
   removed: '48;24;27',
   selected: '42;60;79',
+  choice: '112;181;249',
   code: '30;36;46',
   quote: '45;41;38',
   tableHead: '37;48;63',

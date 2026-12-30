@@ -225,16 +225,28 @@ describe('vendor manifest и sync CLI принадлежат scripts пакет�
 });
 
 /**
- * На собранном Harness проверяем весь путь до меню ACP. Локальный адрес отключает
- * чтение публичного /models, поэтому результат определяется только встроенным каталогом.
+ * На собранном Harness проверяем оба каталога терминала. Локальный адрес
+ * отключает чтение публичного /models, домашняя папка содержит тестовые навыки.
  */
-async function checkDeepSeekModels(node: string, generation: string, cwd: string): Promise<void> {
+async function checkTerminalMenus(node: string, generation: string, cwd: string): Promise<void> {
   const search = await exec(node, ['--input-type=module', '-e',
     "import { DEEPSEEK_DEFAULT_MODEL } from '@deepseek-ai/dsh-web-search-deepseek';"
     + 'console.log(DEEPSEEK_DEFAULT_MODEL);',
   ], { cwd: generation });
 
   assert.equal(search.stdout.trim(), 'deepseek-flash');
+
+  const skills = { visible: 'disable-model-invocation: true', hidden: 'user-invocable: false' };
+
+  for (const [name, flag] of Object.entries(skills)) {
+    const folder = path.join(cwd, '.agents', 'skills', name);
+
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, 'SKILL.md'), [
+      '---', 'name: ' + name, 'description: Проверить изменения', flag,
+      '---', 'Эти инструкции не должны попасть в меню.',
+    ].join('\n'));
+  }
 
   const client = openChatAcp({
     command: node,
@@ -246,6 +258,7 @@ async function checkDeepSeekModels(node: string, generation: string, cwd: string
       TMPDIR: cwd,
       DSH_HOME: path.join(cwd, 'home'),
       DSH_TELEMETRY_DISABLED: '1',
+      GRIGDESK_DSH_TERMINAL_CHAT: 'deepseek',
       DEEPSEEK_API_KEY: 'test-key',
       DEEPSEEK_BASE_URL: 'http://127.0.0.1:1/anthropic',
     },
@@ -259,7 +272,7 @@ async function checkDeepSeekModels(node: string, generation: string, cwd: string
 
     assert.equal(record(capabilities.promptCapabilities).image, true);
 
-    const { configOptions } = await client.request('session/new', { cwd, mcpServers: [] });
+    const { configOptions, sessionId } = await client.request('session/new', { cwd, mcpServers: [] });
     assert.ok(Array.isArray(configOptions));
     const model = configOptions.find((entry) => entry.id === 'model');
     const group = model.options.find((entry: { group: string }) => entry.group === 'deepseek-official');
@@ -269,6 +282,11 @@ async function checkDeepSeekModels(node: string, generation: string, cwd: string
       model.currentValue,
       '["deepseek-official","deepseek-v4-pro"]',
     ]);
+    const method = '_grigdesk/terminal/skills';
+    const result = await client.request(method, { sessionId });
+
+    assert.deepEqual(result.skills, [{ name: 'visible', description: 'Проверить изменения' }]);
+    await assert.rejects(client.request(method, { sessionId: 'other-session' }));
   } finally {
     await client.close();
   }
@@ -355,8 +373,15 @@ describe('builder принадлежит пакету и не требует ser
     assert.deepEqual(await verifyDeepSeekSnapshot(copiedVendor), snapshotBefore,
       'Успешная сборка не создаёт зависимости или compiled-файлы в vendor');
     assert.equal(metadata.inputIdentity.nativeAbi, worker.abi);
-    await t.test('ACP и поиск используют Flash, в меню есть Pro и нет дубля Flash', async () => {
-      await checkDeepSeekModels(worker.node, generation, cwd);
+    await t.test('ACP и поиск используют Flash, в меню есть Pro и только доступные навыки', async () => {
+      await checkTerminalMenus(worker.node, generation, cwd);
+    });
+    await t.test('терминал меняет модель в чате и изолирует переписку при смене исполнителя', async () => {
+      const fixture = path.join(paths.root, 'tests', 'fixtures', 'terminalProviders.mts');
+
+      await exec(worker.node, [fixture, generation], {
+        cwd, timeout: 90000, env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd },
+      });
     });
     await writeFile(path.join(dshArtifactsPath({ env: process.env, home: os.homedir() }),
       'new-package-runtime.json'), JSON.stringify(metadata));

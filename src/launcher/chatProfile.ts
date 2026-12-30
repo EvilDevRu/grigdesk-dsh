@@ -5,6 +5,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { buildGlmRoute, GLM_ROUTE_KEY_ENV, selectGlmServiceKey } from '../../lib/glm/contract.ts';
+import { deepseekHome } from './credentials.ts';
 import { workerEnvironment } from './worker.ts';
 
 export type ChatProvider = 'deepseek' | 'glm' | 'qwen';
@@ -45,7 +46,11 @@ export const chatHelp = `DeepSeek Harness · терминальный чат
 Qwen: QWEN_BASE_URL задаёт свой адрес, QWEN_MODELS — список моделей через запятую.
 При запуске проверяется стабильный выпуск. --no-update-check отключает проверку.
 GLM: --mode ask запрашивает разрешение на каждую правку и команду.
-Команды чата: /model, /effort, /mode, /resume, /status, /help, /exit.
+Нажмите / для меню команд. ↑↓ выбор, Enter или клик применить, Tab дополнить, Esc закрыть.
+/provider или /executor — сменить исполнителя. Модель и уровень запоминаются для каждого отдельно.
+При первом запуске выбираются первая модель и medium или средний доступный уровень рассуждения.
+/model модель · /effort рассуждение · /mode доступ · /resume продолжить · /clear новый чат.
+/skills или $ — навык для черновика. /status — сессия, /update — выпуск, /help — справка, /exit — выход.
 Enter во время работы ставит сообщение в очередь. ↑ возвращает его для правки.
 Esc останавливает ход. Shift+← или F4 открывает вопрос. Tab и Enter раскрывают действия.
 Alt+Enter переносит строку. PgUp и PgDn листают историю или подробности запроса.`;
@@ -189,11 +194,12 @@ function qwenEndpoint(options: ChatOptions): URL {
 }
 
 /**
- * Список из настроек позволяет использовать сервисы без /models. При discovery
- * ключ уходит только на выбранный адрес: редиректы отклоняются.
+ * Флаг -m задаёт стартовую модель, сохраняя для /model весь каталог сервиса.
+ * При отсутствии /models остаётся явный или последний ID. Ключ передаётся
+ * только на выбранный адрес, редиректы и ошибка авторизации не обходятся.
  */
 async function qwenModels(
-  base: URL, key: string, model: string | undefined, signal: AbortSignal,
+  base: URL, key: string, model: string | undefined, signal: AbortSignal, lastModel?: string,
 ): Promise<string[]> {
   const valid = (value: unknown): value is string => typeof value === 'string' && /^[\w.\-:/]+$/u.test(value);
   const manual = process.env.QWEN_MODELS?.split(',').map((entry) => entry.trim()).filter(Boolean);
@@ -206,12 +212,8 @@ async function qwenModels(
     return [...new Set(manual)];
   }
 
-  if (model !== undefined) {
-    if (!valid(model)) {
-      throw new Error('Укажите корректный ID модели Qwen.');
-    }
-
-    return [model];
+  if (model !== undefined && !valid(model)) {
+    throw new Error('Укажите корректный ID модели Qwen.');
   }
 
   let status: number | undefined;
@@ -236,7 +238,7 @@ async function qwenModels(
           ? [entry.id] : [])) : [];
 
       if (models.length) {
-        return [...new Set(models)].sort();
+        return [...new Set(model ? [...models, model] : models)];
       }
     } else {
       await response.body?.cancel();
@@ -247,6 +249,11 @@ async function qwenModels(
 
   if (status === 401 || status === 403) {
     throw new Error(`Qwen: сервис отклонил API-ключ (HTTP ${status}). Проверьте ключ, тариф и регион.`);
+  }
+
+  const fallback = model ?? lastModel;
+  if (valid(fallback)) {
+    return [fallback];
   }
 
   throw new Error('Не получен каталог Qwen. Проверьте доступ или задайте QWEN_MODELS либо --model.');
@@ -343,6 +350,7 @@ export async function createChatProfile(
   provider: ChatProvider,
   mode: ChatMode,
   signal: AbortSignal,
+  lastModel?: string,
 ): Promise<ChatProfile> {
   if (mode === 'ask' && provider !== 'glm') {
     throw new Error('--mode ask доступен только для GLM.');
@@ -435,11 +443,15 @@ export async function createChatProfile(
       }
 
       const base = qwenEndpoint(options);
-      const models = await qwenModels(base, credential, options.model, signal);
+      const models = await qwenModels(base, credential, options.model, signal, lastModel);
       env.QWEN_API_KEY = credential;
       id = 'qwen';
       route = `qwen-${createHash('sha256').update(base.href).digest('hex').slice(0, 16)}`;
       model = models[0]!;
+      // Штатный резерв сжатия 65536 больше всего окна Qwen. При смене модели
+      // после первого сообщения Harness проверяет остаток ещё до отправки запроса.
+      // Из 32768 оставляем 8192 под ответ и 4096 под сжатие, остальное под сообщения.
+      patches.push({ id: 'compaction-basic', config: { headroomTokens: 4096 } });
       config = {
         api: 'openai-completions', baseURL: base.href.replace(/\/+$/u, ''), apiKeyEnv: 'QWEN_API_KEY',
         displayName: 'Qwen',
@@ -459,11 +471,7 @@ export async function createChatProfile(
 
   // Данные терминального чата живут в своём каталоге пользователя, как у Claude Code
   // (~/.claude): сессии по подключению и режиму доступа, отдельно от переписки GrigDesk.
-  const root = process.env.GRIGDESK_DEEPSEEK_HOME ?? path.join(os.homedir(), '.deepseek');
-
-  if (!path.isAbsolute(root)) {
-    throw new Error('GRIGDESK_DEEPSEEK_HOME требует абсолютный путь.');
-  }
+  const root = deepseekHome();
 
   const scheduleRoot = schedule ? await realpath(options.cwd) : null;
   const scope = writableRoots.length || schedule

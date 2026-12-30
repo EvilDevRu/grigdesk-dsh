@@ -31,6 +31,7 @@ interface CachedCheck {
 
 const releases = 'https://github.com/EvilDevRu/grigdesk-dsh/releases';
 const npmPackage = '@grigdesk/dsh';
+export const updateCommand = `npm i -g ${npmPackage}@latest`;
 const npmLatest = `https://registry.npmjs.org/${encodeURIComponent(npmPackage)}/latest`;
 const checkInterval = 20 * 60 * 60 * 1000;
 const coreVersion = String.raw`(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)`;

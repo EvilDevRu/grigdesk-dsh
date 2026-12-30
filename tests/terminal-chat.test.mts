@@ -13,6 +13,8 @@ import type { ToolBlock } from '../src/launcher/tui/screen.ts';
 
 test('справка и ошибка аргументов указывают на команду из npm', () => {
   assert.match(chatHelp, /  dsh chat \[/u);
+  assert.match(chatHelp, /\/model .*\/effort .*\/mode /u);
+  assert.match(chatHelp, /\/skills или \$ .*\/update/u);
   assert.throws(() => parseChatOptions(['--unknown']), /dsh chat --help/u);
 });
 
@@ -148,6 +150,9 @@ test('терминальный профиль разделяет ключи и �
   assert.equal(byId(patch, 'sandbox-policy')?.config.mode, 'workspace-write');
   assert.equal(byId(patch, 'sandbox-policy')?.config.workspaceRoot, process.cwd());
   assert.equal(byId(patch, 'acp')?.config.provider, 'qwen');
+  const reserve = byId(patch, 'compaction-basic')?.config.headroomTokens;
+  assert.ok(reserve > 0 && 32768 - 8192 - reserve > 0, 'после смены модели Qwen нужен бюджет истории');
+  assert.equal(byId(askPatch, 'compaction-basic'), undefined);
   assert.ok(qwenPatches.some((entry) => entry.insert?.[0]?.id === 'llm-pi-ai'
     && entry.insert[0].config?.providers?.qwen));
   for (const id of ['llm-deepseek', 'llm-deepseek-account', 'web-search-deepseek', 'session-title-llm',
@@ -179,7 +184,9 @@ test('терминальный профиль разделяет ключи и �
   const server = createServer((request, response) => {
     assert.equal(request.url, '/v1/models');
     assert.equal(request.headers.authorization, `Bearer ${values.QWEN_API_KEY}`);
-    const data = [{ id: 'qwen3.8-plus' }, { id: 'qwen3-tts-flash' }, { id: 'qwen3-embedding' }];
+    const data = [
+      { id: 'qwen3.8-plus' }, { id: 'qwen3-tts-flash' }, { id: 'qwen3-embedding' }, { id: 'qwen-plus' },
+    ];
     response.statusCode = status;
     response.end(JSON.stringify({ data }));
   });
@@ -200,11 +207,32 @@ test('терминальный профиль разделяет ключи и �
   assert.doesNotMatch(listingPatch, /qwen3-(?:tts|embedding)/u);
   await discovered.cleanup();
 
+  const withModel = parseChatOptions(['-p', 'qwen', '-m', 'qwen-plus']);
+  const full = await createChatProfile(withModel, 'qwen', 'read-only', signal);
+  const allModels = await readFile(full.args[3]!, 'utf8');
+
+  assert.match(allModels, /qwen3\.8-plus.*qwen-plus/u, '-m сохраняет порядок и все модели из /models');
+  assert.doesNotMatch(allModels, /qwen3-(?:tts|embedding)/u);
+  await full.cleanup();
+
+  status = 404;
+  const manual = await createChatProfile(withModel, 'qwen', 'read-only', signal);
+  assert.match(await readFile(manual.args[3]!, 'utf8'), /qwen-plus/u);
+  await manual.cleanup();
+  const defaults = parseChatOptions(['-p', 'qwen']);
+  const savedModel = await createChatProfile(defaults, 'qwen', 'read-only', signal, 'qwen-coder');
+  assert.match(await readFile(savedModel.args[3]!, 'utf8'), /qwen-coder/u);
+  await savedModel.cleanup();
+  await assert.rejects(createChatProfile(defaults, 'qwen', 'read-only', signal, 'bad\nmodel'),
+    /Не получен каталог/u);
+
   status = 401;
+  await assert.rejects(createChatProfile(withModel, 'qwen', 'read-only', signal), /HTTP 401/u);
   await assert.rejects(createChatProfile(parseChatOptions(['-p', 'qwen']), 'qwen', 'read-only', signal),
     /сервис отклонил API-ключ \(HTTP 401\)/u);
 
   delete process.env.QWEN_BASE_URL;
+  process.env.QWEN_MODELS = 'qwen-plus';
   const selected = {
     ...parseChatOptions(['-p', 'qwen', '-m', 'qwen-plus']), grigdeskQwenService: 'qwencloud-token',
   };

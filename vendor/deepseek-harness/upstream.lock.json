@@ -6251,7 +6251,7 @@
   "patches": [
     {
       "path": "acp-settings-bridge.patch",
-      "sha256": "0c7a4f51a6afd4aa9759099586ddf5c7f161de1ed24e9e9a7b4abb2511245208"
+      "sha256": "a93c8225faaa7d2a6419c6bc06d53a52ab4cc460d91b4e34aadcc53999a79e9f"
     },
     {
       "path": "deepseek-flash.patch",

@@ -5,11 +5,13 @@
 import type { UpdateNotice } from '../updateCheck.ts';
 import { actionGroup, changeLabel, changeRows, groupable, type Tool, type ToolBlock } from './actions.ts';
 import { codeLine } from './code.ts';
+import { menuRows, type Menu, type MenuArea } from './completion.ts';
 import { panelHint, panelRows as dialogRows, type Panel, type PanelArea } from './interaction.ts';
 import { markdownBlocks } from './markdown.ts';
 import { paint, type Background, type Segment, type Style } from './palette.ts';
 import { tableRows, type TableLine } from './table.ts';
-import { cells, clean, glyphWidth, graphemes, pad, singleLine, wrapSegments } from './text.ts';
+import { cells, clean, elide, glyphWidth, graphemes, pad, singleLine, wrapSegments } from './text.ts';
+import { updateCard } from './updateCard.ts';
 
 interface Entry {
   text: string;
@@ -27,6 +29,7 @@ export interface SelectModal {
 }
 
 export interface ChatStatus {
+  provider?: string;
   model: string;
   effort?: string;
   directory: string;
@@ -35,6 +38,7 @@ export interface ChatStatus {
 
 export interface ScreenModel {
   title: string;
+  version?: string;
   update: UpdateNotice | null;
   entries: (Entry | ToolBlock)[];
   /** Первая видимая строка истории. null держит экран у конца. */
@@ -49,6 +53,7 @@ export interface ScreenModel {
   task: string;
   toolFocus: ToolBlock | null;
   modal: SelectModal | null;
+  menu: Menu | null;
   panel: Panel | null;
   running: boolean;
   queue: string[];
@@ -78,6 +83,7 @@ export interface Frame {
   cursor: { row: number; column: number } | null;
   history: { top: number; max: number; page: number };
   select?: { row: number; left: number; right: number; first: number; count: number };
+  menu?: MenuArea;
   tools?: ToolArea[];
   input?: { row: number; lines: InputLine[] };
   panel?: PanelArea;
@@ -114,7 +120,7 @@ export function createScreen(title = ''): ScreenModel {
   return {
     title, update: null, entries: [], scroll: null, input: '', caret: 0, prompt: '› ',
     editing: true, hint: '', warning: '', status: null, task: '', toolFocus: null,
-    modal: null, busy: null, panel: null, running: false, queue: [], jobs: [], paused: false,
+    modal: null, menu: null, busy: null, panel: null, running: false, queue: [], jobs: [], paused: false,
     color: process.env.NO_COLOR === undefined,
   };
 }
@@ -146,13 +152,13 @@ export function append(model: ScreenModel, text: string, style: Style = 'normal'
  * Дописывает фрагмент только к последнему сообщению.
  * Обновления инструментов редактируют свои блоки отдельно.
  */
-export function amend(model: ScreenModel, text: string): void {
+export function amend(model: ScreenModel, text: string, redact = clean): void {
   const last = model.entries.at(-1);
 
   if (last && 'text' in last) {
-    last.text += clean(text);
+    last.text = redact(last.text + text);
   } else {
-    append(model, text);
+    append(model, redact(text));
   }
 }
 
@@ -445,6 +451,7 @@ function toolRows(block: ToolBlock, available: number): HistoryLine[] {
 function historyRows(model: ScreenModel, width: number): HistoryLine[] {
   const { entries } = model;
   const rows: HistoryLine[] = [];
+  let afterMessage = false;
 
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i]!;
@@ -460,14 +467,26 @@ function historyRows(model: ScreenModel, width: number): HistoryLine[] {
     if (!('tool' in entry)) {
       const next = messageRows(entry, width);
 
-      if (rows.length && next.length) {
+      if (!next.length) {
+        continue;
+      }
+
+      if (rows.length) {
         rows.push({ segments: [] });
       }
 
       for (const row of next) {
         rows.push(row);
       }
+      afterMessage = true;
       continue;
+    }
+
+    // Отступ нужен только перед первым действием после видимого текста.
+    // Пустые фрагменты и скрытые вопросы не меняют границу блока.
+    if (afterMessage) {
+      rows.push({ segments: [] });
+      afterMessage = false;
     }
 
     const items = [entry];
@@ -503,18 +522,12 @@ function historyRows(model: ScreenModel, width: number): HistoryLine[] {
 }
 
 /**
- * Многоточие занимает одну клетку и обозначает обрезанный путь или заголовок.
- */
-function elide(text: string, width: number): string {
-  return width <= 0 ? '' : cells(text) <= width ? text : pad(text, width - 1).trimEnd() + '…';
-}
-
-/**
  * Модель, папка и задача имеют собственные стили. Длинная задача сокращается
  * первой, а модель остаётся видимой даже в узком терминале.
  */
 function footerInfo(model: ScreenModel): Segment[] {
   const fields = [
+    segment(model.status?.provider ?? '', 'accent'),
     segment(model.status?.model ?? '', 'accent'),
     segment(model.status?.effort ?? '', 'dim'),
     segment(model.status?.directory ?? '', 'user'),
@@ -640,13 +653,14 @@ export function composerPadded(width: number, height: number): boolean {
  * Уведомление занимает правую часть шапки и оставляет историю на месте.
  * В узком окне сохраняется номер версии, а подпись чата по необходимости сокращается.
  */
-function headerParts(model: ScreenModel, width: number): Segment[] {
+function headerParts(model: ScreenModel, width: number, expanded = false): Segment[] {
   const title = singleLine(model.title);
   const brand = segment('DSH', 'heading');
-  const label = title ? ` · ${title}` : '';
+  const version = model.version ? ' v' + singleLine(model.version) : '';
+  const label = version + (title ? ` · ${title}` : '');
   const notice = model.update;
 
-  if (!notice) {
+  if (!notice || expanded) {
     return [brand, segment(label, 'dim')];
   }
 
@@ -689,7 +703,7 @@ export function activitySegments(busy: ScreenModel['busy'], now: number, width: 
  * укорачиваем путь, затем прячем задачу и только потом уровень рассуждения.
  */
 function statusRow(model: ScreenModel, width: number): Segment[] {
-  const { model: name, effort, directory, access } = model.status!;
+  const { provider, model: name, effort, directory, access } = model.status!;
   const mode = singleLine(access ?? '');
   const sep = segment(' · ', 'border');
   const area = Math.max(0, width - cells(mode) - 3);
@@ -697,8 +711,16 @@ function statusRow(model: ScreenModel, width: number): Segment[] {
   const result: Segment[] = [];
 
   if (area >= 4) {
-    result.push(segment(elide(title, area), 'bold'));
     const extra = effort ? singleLine(effort) : '';
+    const needed = cells(title) + (extra ? cells(extra) + 3 : 0);
+
+    // В узком окне важнее отличить модели одного исполнителя и видеть
+    // текущий уровень. Имя исполнителя всегда остаётся в /status.
+    if (provider && cells(singleLine(provider)) + 3 + needed <= area) {
+      result.push(segment(singleLine(provider), 'accent'), sep);
+    }
+
+    result.push(segment(elide(title, area), 'bold'));
 
     if (extra && lineWidth(result) + cells(extra) + 3 <= area) {
       result.push(sep, segment(extra, 'dim'));
@@ -738,6 +760,24 @@ function shortcuts(model: ScreenModel, panel: PanelArea | undefined, width: numb
   if (model.toolFocus) {
     return 'Enter раскрыть / свернуть   Tab дальше   Esc к вводу';
   }
+  if (model.menu) {
+    const { items, selected, scope, partial } = model.menu;
+    const action = items[selected]?.action;
+    const enter = action === 'open' ? 'открыть' : action === 'insert' ? 'вставить' : 'выбрать';
+    const position = items.length ? `${selected + 1}/${items.length}` : '';
+    const where = scope === 'skills' ? partial ? 'Неполный список  ' : 'Навыки  '
+      : scope === 'provider' ? 'Исполнитель · новый чат  '
+      : scope === 'model' ? 'Модели  ' : scope === 'effort' ? 'Рассуждение  '
+        : scope === 'mode' ? 'Новая сессия  ' : '';
+
+    if (!action) {
+      return 'Esc закрыть';
+    }
+
+    const full = `${where}${position}  ↑↓ выбор   Enter ${enter}   Tab дополнить   Esc закрыть`;
+
+    return cells(full) <= width ? full : `↑↓ Enter Esc  ${position}   ${where}`;
+  }
   if (older) {
     return '↓ PgDn · к новым сообщениям';
   }
@@ -751,7 +791,7 @@ function shortcuts(model: ScreenModel, panel: PanelArea | undefined, width: numb
   }
 
   return model.paused ? '↑ изменить очередь   Enter отправить'
-    : 'Enter отправить   Tab действия   /mode доступ   /help';
+    : '/ команды   $ навыки   Enter отправить   Tab действия   /help';
 }
 
 /**
@@ -766,9 +806,11 @@ export function render(model: ScreenModel, width: number, height: number, now = 
   const lines: string[] = [];
   const footer = height >= 4;
   const history = { top: 0, max: 0, page: 0 };
+  const card = model.update && !model.entries.length && !model.modal && !model.panel && !model.busy
+    ? updateCard(model.update, model.version, inner, height, Boolean(model.menu), model.color) : [];
 
   if (height >= 2 && (!model.panel || height >= 8)) {
-    lines.push(row(headerParts(model, inner)));
+    lines.push(row(headerParts(model, inner, card.length > 0)));
   }
 
   if (model.modal) {
@@ -777,6 +819,9 @@ export function render(model: ScreenModel, width: number, height: number, now = 
 
   if (height >= 10 && inset) {
     lines.push(row([]));
+  }
+  for (const parts of card) {
+    lines.push(row(parts));
   }
 
   const withStatus = Boolean(model.status?.access) && height >= 9;
@@ -793,6 +838,7 @@ export function render(model: ScreenModel, width: number, height: number, now = 
   const room = available - input.length;
   let queueRow: number | undefined;
   let panel: PanelArea | undefined;
+  let menu: MenuArea | undefined;
 
   if (model.panel) {
     const draft = choosing && model.input && room >= 7;
@@ -836,6 +882,23 @@ export function render(model: ScreenModel, width: number, height: number, now = 
     queueRow = lines.length + room;
   }
 
+  if (model.menu && !model.panel && lower.length < room) {
+    const { rows, first, count } = menuRows(model.menu, inner, room - lower.length);
+
+    for (const { active, parts } of rows) {
+      lower.push(row(parts, active ? 'choice' : undefined));
+    }
+    if (!count) {
+      lower.push(row([segment(model.menu.message, 'dim')]));
+    }
+    if (queueRow) {
+      queueRow -= count || 1;
+    }
+    menu = {
+      menu: model.menu, row: lines.length + room - (count || 1) + 1,
+      first, count, left: inset + 1, right: width - inset,
+    };
+  }
   history.page = room - lower.length;
   const transcript = historyRows(model, inner);
   const tools: ToolArea[] = [];
@@ -905,7 +968,7 @@ export function render(model: ScreenModel, width: number, height: number, now = 
   }
 
   if (footer) {
-    lines.push(row(withStatus || panel || model.running
+    lines.push(row(withStatus || panel || model.running || menu
       ? [segment(shortcuts(model, panel, inner, older), 'dim')]
       : footerRow(model, inner, older, tools.length > 0)));
   }
@@ -918,7 +981,7 @@ export function render(model: ScreenModel, width: number, height: number, now = 
   } : null;
 
   return {
-    lines, cursor, history, tools, panel, queueRow,
+    lines, cursor, history, tools, panel, menu, queueRow,
     input: editing ? { row: inputRow, lines: input } : undefined,
   };
 }

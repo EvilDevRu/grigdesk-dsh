@@ -7,6 +7,7 @@ import { installTerminalApprovals } from './toolPermissionGate.mjs';
 
 const terminal = process.env.GRIGDESK_DSH_TERMINAL_CHAT;
 const glm = terminal === '1';
+const interactive = glm || terminal === 'deepseek' || terminal === 'qwen';
 const askBeforeChanges = glm && process.env.GRIGDESK_DSH_TERMINAL_ASK === '1';
 
 export const name = 'grigdesk-acp-settings';
@@ -38,6 +39,48 @@ function parameters(value) {
 }
 
 /**
+ * pi-ai может собрать все реплики в один текст и все размышления в другой.
+ * Для экрана возвращаем порядок фрагментов потока только при полном совпадении
+ * обоих текстов с итогом Harness. Запись сессии и контекст модели не меняются.
+ */
+function terminalBlocks({ message: { content }, stream }) {
+  const [first, second, ...rest] = content;
+  const pair = first?.type === 'text' && second?.type === 'reasoning'
+    || first?.type === 'reasoning' && second?.type === 'text';
+
+  if (!pair || !Array.isArray(stream) || rest.some((block) => block.type !== 'tool-call')) {
+    return content;
+  }
+
+  const parts = [];
+
+  for (const record of stream) {
+    if (record.type !== 'text-chunks' && record.type !== 'reasoning-chunks') {
+      continue;
+    }
+
+    const type = record.type === 'text-chunks' ? 'text' : 'reasoning';
+    const text = record.texts.join('');
+    const last = parts.at(-1);
+
+    if (last?.type === type) {
+      last.text += text;
+    } else if (text) {
+      parts.push({ type, text });
+    }
+  }
+
+  const matches = (block) => parts.filter((part) => part.type === block.type)
+    .map((part) => part.text).join('') === block.text;
+
+  if (parts.length <= 2 || !matches(first) || !matches(second)) {
+    return content;
+  }
+
+  return [...parts, ...rest];
+}
+
+/**
  * Сервис захватывается при injection и остаётся тем же владельцем namespaces.
  * Обе операции доступны host-клиенту до любой рабочей session/prompt.
  */
@@ -46,8 +89,9 @@ export function apply(ctx) {
 
   ctx.provide('grigdeskAcpSettingsBridge', {
     capabilities: { 'grigdesk.settings': { contract: 1 } },
+    terminalBlocks: interactive ? terminalBlocks : undefined,
     configure(app, owner) {
-      if (glm || terminal === 'deepseek' || terminal === 'qwen') {
+      if (interactive) {
         configureTerminal(ctx, app, owner);
       }
 
@@ -73,6 +117,29 @@ export function apply(ctx) {
  */
 function configureTerminal(ctx, app, owner) {
   const ready = askBeforeChanges ? installTerminalApprovals(ctx, owner) : undefined;
+
+  // Ровно тот же агент, папка и реестр, что при разрешении /имя в tool-skill.
+  // Команде выбора нужны только пользовательские метки, без инструкций и путей.
+  app.onRequest('_grigdesk/terminal/skills', parameters, async ({ params, signal }) => {
+    const agent = typeof params.sessionId === 'string' && owner.agent(params.sessionId);
+
+    if (!agent) {
+      throw RequestError.invalidParams();
+    }
+
+    const cwd = await ctx.get('workingDirectory').ensure(agent, signal);
+    const { skills, complete } = await ctx.get('skills').snapshot({ cwd, scope: agent, signal });
+
+    if (owner.agent(params.sessionId) !== agent) {
+      throw RequestError.invalidParams();
+    }
+
+    return {
+      skills: skills.filter(({ invocation }) => invocation.userInvocable)
+        .map(({ name, description }) => ({ name, description: description.slice(0, 512) })),
+      incomplete: !complete,
+    };
+  });
 
   /**
    * Root проверяется через ACP owner, а принадлежность ребёнка — реестром DSH.

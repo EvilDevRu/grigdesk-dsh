@@ -6,6 +6,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
 import { ESCAPE_TIMEOUT_MS, KeyDecoder, type Key } from '../src/launcher/tui/keys.ts';
+import type { CommandCatalog, SkillCatalog } from '../src/launcher/tui/completion.ts';
 import { createPanel } from '../src/launcher/tui/interaction.ts';
 import { createTuiView } from '../src/launcher/tui/view.ts';
 import { answerQuestions, permissionPanel, toolDisplay } from '../src/launcher/chatActions.ts';
@@ -198,6 +199,21 @@ test('кадр держит поле и навигацию на экране п�
   assert.equal(assertFrame(model, 1, 1).cursor?.column, 1);
 });
 
+test('узкий терминал сохраняет модель, уровень и доступ, широкий также показывает исполнителя', () => {
+  const screen = createScreen('Терминальный чат');
+
+  screen.status = {
+    provider: 'DeepSeek', model: 'deepseek-v4-pro', effort: 'max',
+    directory: '~/Workspace/DSH', access: 'Только чтение',
+  };
+  screen.editing = true;
+  const wide = clean(assertFrame(screen, 90, 14).lines.at(-2)!);
+  const narrow = clean(assertFrame(screen, 44, 14).lines.at(-2)!);
+
+  assert.match(wide, /DeepSeek · deepseek-v4-pro · max · ~\/Workspace\/DSH · Только чтение/u);
+  assert.match(narrow, /deepseek-v4-pro · max · Только чтение/u);
+});
+
 test('цвет и NO_COLOR сохраняют ту же геометрию истории, композера и футера', () => {
   const model = createScreen('Терминальный чат');
   const previous = process.env.NO_COLOR;
@@ -331,6 +347,48 @@ test('таблица, цитата и код сохраняют структур
     const bare = assertFrame({ ...model, color: false }, width, 45);
 
     assert.deepEqual(bare.lines, decorated.lines.map(clean));
+  }
+});
+
+test('текст отделён от размышления и группы действий, а соседние действия идут подряд', () => {
+  const model = createScreen();
+  const thought = {
+    tool: { name: 'Размышление', command: '', status: '', output: 'Строка 1\nСтрока 2' },
+    expanded: false,
+  };
+  const read = { name: 'read', command: 'README.md', status: 'completed', output: 'OK' };
+
+  append(model, 'Список\n- Первый\n- Второй\n');
+  append(model, ' \n');
+  model.entries.push(thought);
+  append(model, 'Продолжение');
+  model.entries.push({ tool: read, expanded: false }, { tool: read, expanded: false });
+  model.entries.push({ tool: { ...read, status: 'failed' }, expanded: false });
+  append(model, 'Итог');
+
+  for (const width of [22, 56, 120]) {
+    for (const expanded of [false, true]) {
+      thought.expanded = expanded;
+      const frame = assertFrame(model, width, 28);
+      const lines = frame.lines.map((line) => clean(line).trim());
+      const [header, group, failure] = frame.tools!;
+      const index = header!.row - 1;
+
+      assert.equal(header!.block, thought);
+      assert.match(lines[index]!, /Размышление/u);
+      assert.equal(lines[index - 1], '');
+      assert.match(lines[index - 2]!, /Второй$/u);
+
+      const end = index + (expanded ? 2 : 0);
+
+      assert.equal(lines[end + 1], '');
+      assert.match(lines[end + 2]!, /Продолжение$/u);
+      assert.equal(lines[end + 3], '');
+      assert.equal(group!.row - 1, end + 4);
+      assert.equal(failure!.row, group!.row + 1);
+      assert.equal(lines[failure!.row], '');
+      assert.match(lines[failure!.row + 1]!, /Итог$/u);
+    }
   }
 });
 
@@ -1021,6 +1079,158 @@ function interactiveTurn() {
   return { view, signal, press };
 }
 
+const menuCatalog: CommandCatalog = {
+  glm: true,
+  provider: [{ name: 'DeepSeek', value: 'deepseek', current: true }, { name: 'GLM', value: 'glm' }],
+  model: [{ name: 'Flash', value: 'flash', current: true }, { name: 'Pro', value: 'pro' }],
+  mode: [{ name: 'Только чтение', value: 'read-only' }],
+  effort: [{ name: 'high', value: 'high', current: true }],
+  skills: async () => ({
+    skills: [
+      { name: 'docs', description: 'Документация' },
+      { name: 'check', description: 'Проверка' },
+    ],
+    incomplete: false,
+  }),
+};
+
+test('выбор модели предлагает новые уровни, прямой ID и Esc сохраняют глубину', async (t) => {
+  const { view, signal, press } = interactiveTurn();
+
+  t.after(() => view.close());
+  view.endTurn(true);
+  view.commands(menuCatalog);
+  const model = view.ask('', signal);
+  assert.match(await press('/model\r'), /1\. Flash ✓[\s\S]+2\. Pro/u);
+  await press('2');
+  assert.equal(await model, '/model pro');
+  view.commands({
+    ...menuCatalog,
+    model: [{ name: 'Pro', value: 'pro', current: true }],
+    effort: [...menuCatalog.effort, { name: 'max', value: 'max' }],
+  });
+  const effort = view.ask('', signal);
+
+  assert.match(await press(), /1\. high ✓[\s\S]+2\. max/u);
+  await press('\x1b');
+  await new Promise((resolve) => setTimeout(resolve, ESCAPE_TIMEOUT_MS + 30));
+  await press('/model pro\r');
+  assert.equal(await effort, '/model pro');
+  const direct = view.ask('', signal);
+
+  assert.doesNotMatch(await press(), /2\. max/u);
+  await press('/model deepseek-v4-flash\r');
+  assert.equal(await direct, '/model deepseek-v4-flash');
+  const mode = view.ask('', signal);
+
+  await press('/mode\r\r');
+  assert.equal(await mode, '/mode read-only');
+});
+
+test('после выбора модели можно сразу открыть /provider вместо предложенного /effort', async (t) => {
+  const { view, signal, press } = interactiveTurn();
+
+  t.after(() => view.close());
+  view.endTurn(true);
+  view.commands(menuCatalog);
+  const model = view.ask('', signal);
+  await press('/model\r2');
+  assert.equal(await model, '/model pro');
+  view.commands({
+    ...menuCatalog,
+    model: [{ name: 'Pro', value: 'pro', current: true }],
+    effort: [...menuCatalog.effort, { name: 'max', value: 'max' }],
+  });
+  const provider = view.ask('', signal);
+
+  assert.match(await press(), /2\. max/u);
+  assert.match(await press('/executor\r'), /1\. DeepSeek ✓[\s\S]+2\. GLM/u);
+  await press('2');
+  assert.equal(await provider, '/provider glm');
+});
+
+test('при просмотре старых сообщений /mode открывает права поверх истории', async (t) => {
+  const { view, signal, press } = interactiveTurn();
+
+  t.after(() => view.close());
+  view.endTurn(true);
+  view.commands(menuCatalog);
+  view.print('Строка длинного ответа\n'.repeat(60));
+  const input = view.ask('', signal);
+
+  await press();
+  assert.match(await press('\x1b[5~'), /к новым сообщениям/u);
+  const filtered = await press('/mode');
+
+  assert.match(filtered, /› \/mode +Выбрать права доступа/u);
+  assert.match(filtered, /Enter открыть/u);
+  assert.match(await press('\r'), /1\. Только чтение/u);
+  await press('\r');
+  assert.equal(await input, '/mode read-only');
+});
+
+test('Enter и Tab вставляют навыки в один черновик, команда не попадает в очередь', async (t) => {
+  const { view, signal, press } = interactiveTurn();
+
+  t.after(() => view.close());
+  view.commands(menuCatalog);
+  assert.match(await press('/skills\r'), /Команды доступны после завершения хода/u);
+  await press('\x15');
+  view.endTurn(true);
+  const prompt = view.ask('', signal);
+
+  assert.match(await press('/skills\r'), /\/docs +Документация/u);
+  assert.match(await press('до\r'), /› \/docs /u);
+  assert.match(await press('Первый шаг, затем $che'), /\/check +Проверка/u);
+  assert.match(await press('\t'), /› \/docs Первый шаг, затем \/check /u);
+  await press('перед выпуском\r');
+  assert.equal(await prompt, '/docs Первый шаг, затем /check перед выпуском');
+});
+
+test('поиск /d поднимает /docs при получении каталога и учитывает ручной выбор', async (t) => {
+  const { view, signal, press } = interactiveTurn();
+
+  t.after(() => view.close());
+  view.endTurn(true);
+  view.commands(menuCatalog);
+  const input = view.ask('', signal);
+
+  assert.match(await press('/d'), /› \/docs +Документация/u);
+  await press('\rДальше\r');
+  assert.equal(await input, '/docs Дальше');
+  const second = view.ask('', signal);
+
+  await press('/d\x1b[B\x1b[B');
+  await press('\r\r');
+  assert.equal(await second, '/mode read-only');
+});
+
+test('запоздалый результат запроса навыков не возвращает закрытый список', async (t) => {
+  const { view, signal, press } = interactiveTurn();
+  let finish!: (value: SkillCatalog) => void;
+  const pending = new Promise<SkillCatalog>((resolve) => {
+    finish = resolve;
+  });
+  let calls = 0;
+
+  t.after(() => view.close());
+  view.endTurn(true);
+  view.commands({ ...menuCatalog, skills: () => {
+    calls++;
+    return pending;
+  } });
+  const prompt = view.ask('', signal);
+
+  assert.match(await press('Черновик $do'), /Ищу навыки/u);
+  await press('\x1b');
+  await new Promise((resolve) => setTimeout(resolve, ESCAPE_TIMEOUT_MS + 30));
+  finish(await menuCatalog.skills());
+  assert.doesNotMatch(await press(), /Документация/u);
+  assert.equal(calls, 1);
+  await press('\r');
+  assert.equal(await prompt, 'Черновик $do');
+});
+
 test('очередь идёт по порядку, прерванный ход не отправляет её, черновик остаётся', async (t) => {
   const { view, signal, press } = interactiveTurn();
 
@@ -1090,6 +1300,31 @@ test('вопросы с выбором, собственный ответ и р�
   await press('\r');
   assert.deepEqual(await granted, { selected: [0] });
   assert.match(await press('!'), /чернови!к/u);
+});
+
+test('один ответ может чередовать размышления и текст даже без идентификатора ACP', async (t) => {
+  for (const id of ['одно сообщение', undefined]) {
+    const { view, press } = interactiveTurn();
+
+    t.after(() => view.close());
+    for (const part of ['Блок', ' ', 'А', '\n', 'Строка 2']) {
+      view.stream(part, id, 'thought');
+    }
+    view.stream('Первая ', id);
+    view.stream('фраза.', id);
+    view.stream('Блок Б', id, 'thought');
+    view.stream('Вторая фраза.', id);
+    const initial = await press();
+
+    assert.match(initial, /Размышление +▸ 2 строки.*Первая фраза\./su);
+    assert.match(initial, /Первая фраза\..*Размышление +▸ 1 строка.*Вторая фраза\./su);
+    assert.doesNotMatch(initial, /Блок [АБ]|Строка 2/u);
+
+    const first = await press('\t\r');
+    assert.match(first, /Блок А.*Строка 2/su);
+    assert.doesNotMatch(first, /Блок Б/u);
+    assert.match(await press('\t\r'), /Блок Б/u);
+  }
 });
 
 test('группа раскрывается отдельно от вывода, правка и ошибка остаются на виду', async (t) => {
