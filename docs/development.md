@@ -52,6 +52,9 @@ GitHub Release публикуется после успешного заверш
 | Windows x64 и ARM64 | `--verify --json` и metadata на нативных runner | `dsh-win32-x64.exe`, `dsh-win32-arm64.exe` и `.sha256` в GitHub Release |
 | Android `arm64-v8a` и `x86_64` | ELF, загрузчик Bionic, выравнивание сегментов, ресурс SEA и контрольные суммы | Артефакты Actions `dsh-android-arm64-v8a` и `dsh-android-x86_64` |
 
+Сборка и проверка Apple Silicon идут на `macos-26`. Для нативных утилит
+`process-identity` и `setsid` компилятор сохраняет минимальную версию macOS 15.0.
+
 Допуск GLM — это вход сборки. Живой smoke требует ключи Z.ai, поэтому выполняется
 **локально**, а CI собирает все платформы из уже зафиксированного `compatibility/glm.json`.
 
