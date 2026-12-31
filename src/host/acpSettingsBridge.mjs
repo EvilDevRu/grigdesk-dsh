@@ -1,18 +1,22 @@
 // Приватный stdio-мост связывает ACP SDK с исходным settings controller.
-// Он не регистрирует инструменты модели и не дублирует проверку схемы или CAS.
+// Расширение tools подключается только к интерактивному профилю терминала.
 
 import { RequestError } from '@agentclientprotocol/sdk';
+import { defineTool } from '@deepseek-ai/dsh-tools';
 
 import { installTerminalApprovals } from './toolPermissionGate.mjs';
 
 const terminal = process.env.GRIGDESK_DSH_TERMINAL_CHAT;
 const glm = terminal === '1';
 const interactive = glm || terminal === 'deepseek' || terminal === 'qwen';
+const media = interactive && process.env.GRIGDESK_DSH_TERMINAL_MEDIA
+  ? JSON.parse(process.env.GRIGDESK_DSH_TERMINAL_MEDIA) : [];
 const askBeforeChanges = glm && process.env.GRIGDESK_DSH_TERMINAL_ASK === '1';
 
 export const name = 'grigdesk-acp-settings';
 export const inject = ['settingsController', 'settings',
-  ...askBeforeChanges ? ['tools', 'approval', 'sandboxPolicy'] : []];
+  ...askBeforeChanges || media.length ? ['tools', 'sandboxPolicy'] : [],
+  ...askBeforeChanges ? ['approval'] : []];
 
 /**
  * SDK сохраняет бизнес-причину controller через штатный RequestError.
@@ -117,6 +121,37 @@ export function apply(ctx) {
  */
 function configureTerminal(ctx, app, owner) {
   const ready = askBeforeChanges ? installTerminalApprovals(ctx, owner) : undefined;
+
+  for (const { name, description, inputSchema } of media) {
+    const parameters = Object.fromEntries(Object.entries(inputSchema.properties).map(([field, spec]) =>
+      [field, inputSchema.required.includes(field) ? { ...spec, required: true } : spec]));
+
+    ctx.tools.register(defineTool({
+      name, description, parameters, timeoutMs: 21 * 60_000,
+      output: {
+        schema: { type: 'string' },
+        render: (_args, text) => [{ type: 'text', text }],
+      },
+      async execute(args, { agent, signal }) {
+        const session = agent.session;
+
+        if (owner.agent(session.id) !== agent || session.header.origin === 'subagent'
+          || ctx.get('sandboxPolicy').resolve({ session }).mode !== 'workspace-write') {
+          throw new Error('Генерация доступна только в основном чате с правом записи.');
+        }
+
+        const result = await owner.client().request('_grigdesk/terminal/media', {
+          sessionId: session.id, name, args,
+        }, { signal });
+
+        if (!result?.ok || typeof result.path !== 'string') {
+          throw new Error(result?.error || 'Медиа не получено.');
+        }
+
+        return result.path;
+      },
+    }));
+  }
 
   // Ровно тот же агент, папка и реестр, что при разрешении /имя в tool-skill.
   // Команде выбора нужны только пользовательские метки, без инструкций и путей.

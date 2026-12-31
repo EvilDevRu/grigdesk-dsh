@@ -18,6 +18,7 @@ import { dshArtifactsPath } from '../lib/runtime/dshHome.ts';
 import { openChatAcp, record } from '../src/launcher/chatAcp.ts';
 import { createDeepSeekVendorFixture, selectedDeepSeekVendor } from './helpers/deepseekVendor.mts';
 import { testDeepSeekRuntimeDependencies } from './helpers/deepseekBinary.mts';
+import { checkMediaSession } from './helpers/mediaSession.mts';
 
 interface CommandFailure extends Error {
   code: number;
@@ -375,6 +376,7 @@ describe('builder принадлежит пакету и не требует ser
     assert.equal(metadata.inputIdentity.nativeAbi, worker.abi);
     await t.test('ACP и поиск используют Flash, в меню есть Pro и только доступные навыки', async () => {
       await checkTerminalMenus(worker.node, generation, cwd);
+      await checkMediaSession(worker.node, [path.join(generation, 'entry.mjs')], cwd);
     });
     await t.test('терминал меняет модель в чате и изолирует переписку при смене исполнителя', async () => {
       const fixture = path.join(paths.root, 'tests', 'fixtures', 'terminalProviders.mts');

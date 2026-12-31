@@ -141,6 +141,7 @@ Between turns, type `/` to see commands for the current provider. Type to filter
 | `/provider` or `/executor` | Switch to DeepSeek, GLM or Qwen in a new chat. |
 | `/model` | Switch models in this chat, then optionally choose reasoning effort. |
 | `/effort` | Change reasoning effort for the current model. |
+| `/image file [:: question]` | Send a PNG, JPEG or WebP up to 10 MiB to a Qwen model with image input. |
 | `/mode` or `/permissions` | Choose the access mode. Changing it starts a new session. |
 | `/skills` or `$` | Search skills and insert `/name` into the draft. Press `Enter` again to send. |
 | `/status` | Show the provider, model, effort, folder, permissions and session ID. |
@@ -187,6 +188,28 @@ Sessions and chat settings are stored in `~/.deepseek/cli/` by default.
 |---|---|
 | [V4.1 Flash](https://api-docs.deepseek.com/news/news261214/) | `dsh chat -p deepseek -m deepseek-flash` |
 | V4 Pro | `dsh chat -p deepseek -m deepseek-v4-pro` |
+
+### Images and video
+
+On official Qwen routes, DSH fills in missing limits and vision capabilities for known models.
+Qwen4 Max and Qwen4 35B-A3B support `off`, `low`, `high` and `xhigh`. Switching reasoning off
+caps the answer at 131,072 tokens. Service limits and the available context can lower this further.
+DSH keeps dedicated image, video and speech generators out of the chat model selector.
+
+In a writable terminal chat, ask the agent to create an image or video in plain language.
+Each request needs a separate confirmation before files or prompts go to the generation API.
+Review the model, size, duration, prompt and references. DSH saves results in the working directory.
+
+| Account | Available operations |
+|---|---|
+| QwenCloud Token Plan or direct regional QwenCloud / DashScope API | Generate and edit images with Qwen-Image-3.5 or 3.0 Pro. Generate or extend video with HappyWan. HappyWan Prime requires API access. |
+| Z.ai API | Generate images with GLM-Image or 5/10 second videos with CogVideoX-3. |
+
+Models and quotas depend on the account and region. Other endpoints, including Coding Plan,
+receive no media tools. DSH never switches to a separate billing route.
+Qwen edits can use a mask as a visual reference. The model may also change pixels outside the mask.
+Extending a clip may return only the new segment. Cancelling stops local processing.
+A job the service has already accepted may still be billed. Check its status before trying again.
 
 ## Updates and compatibility
 

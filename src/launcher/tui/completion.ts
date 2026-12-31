@@ -20,6 +20,7 @@ export interface SkillCatalog {
 
 export interface CommandCatalog {
   glm: boolean;
+  vision?: boolean;
   provider: MenuOption[];
   model: MenuOption[];
   effort: MenuOption[];
@@ -66,6 +67,7 @@ const commands = [
   ['provider', 'Сменить исполнителя · новый чат'],
   ['skills', 'Найти навык и вставить в запрос'],
   ['effort', 'Настроить уровень рассуждения'],
+  ['image', 'Отправить файл · /image путь [:: вопрос]'],
   ['mode', 'Выбрать права доступа · новая сессия'],
   ['status', 'Модель, папка, права и сессия'],
   ['resume', 'Продолжить сохранённую сессию'],
@@ -177,7 +179,7 @@ export function buildMenu(
 
     for (const [id, detail] of commands) {
       if (!catalog.glm && (id === 'goal' || id === 'plan')
-        || id === 'effort' && !catalog.effort.length) {
+        || id === 'image' && !catalog.vision || id === 'effort' && !catalog.effort.length) {
         continue;
       }
 
@@ -248,7 +250,7 @@ export function applyItem(menu: Menu, tab: boolean) {
     return { input, caret: graphemes(left).length + 1, run: false };
   }
 
-  const open = item.action === 'open';
+  const open = item.action === 'open' || item.action === 'run' && item.value === 'image';
   const value = item.action === 'pick' ? menu.scope + ' ' + item.value : item.value;
   const input = '/' + value + (open || tab && item.action === 'run' ? ' ' : '');
 

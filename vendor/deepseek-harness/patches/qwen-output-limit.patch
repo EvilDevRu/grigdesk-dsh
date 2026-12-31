@@ -1,0 +1,19 @@
+diff --git a/packages/llm/llm-pi-ai/src/adapter.ts b/packages/llm/llm-pi-ai/src/adapter.ts
+--- a/packages/llm/llm-pi-ai/src/adapter.ts
++++ b/packages/llm/llm-pi-ai/src/adapter.ts
+@@ -471,8 +471,14 @@
+         this.config.onThinkingOmitted?.({ provider: options.provider, model: options.model, count })
+       })
++      // У Qwen4 выключение рассуждений уменьшает потолок ответа вдвое.
++      // Режим выбирается после загрузки каталога и может меняться между ходами.
++      const capped = process.env.GRIGDESK_DSH_QWEN_OFFICIAL === '1' && options.provider === 'qwen'
++        && (model.id === 'qwen4-max' || model.id === 'qwen4-35b-a3b')
++        && (reasoning === 'off' || reasoning === undefined)
++      const maxTokens = capped ? Math.min(options.maxTokens ?? model.maxTokens, 131_072) : options.maxTokens
+       const events = snapshot.models.streamSimple(model, context, {
+         ...profileOptions(profile, reasoning, apiKey),
+         ...options.temperature === undefined ? {} : { temperature: options.temperature },
+-        ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
++        ...maxTokens === undefined ? {} : { maxTokens },
+         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
+         signal: watchdog.signal,

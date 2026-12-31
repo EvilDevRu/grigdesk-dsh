@@ -30,6 +30,7 @@ export function openChatAcp(options: {
   env: NodeJS.ProcessEnv;
   update(params: RecordValue): void;
   approve(params: RecordValue): Promise<RecordValue>;
+  media?(params: RecordValue): Promise<RecordValue>;
   question?(params: RecordValue): Promise<RecordValue>;
   child?(params: RecordValue): void;
   job?(params: RecordValue): void;
@@ -101,6 +102,12 @@ export function openChatAcp(options: {
         send({ id: message.id, result });
       }, () => {
         send({ id: message.id, result: { outcome: { outcome: 'cancelled' } } });
+      });
+    } else if (message.method === '_grigdesk/terminal/media' && message.id !== undefined && options.media) {
+      void options.media(record(message.params)).then((result) => {
+        send({ id: message.id, result });
+      }, () => {
+        send({ id: message.id, result: { ok: false, error: 'Генерация остановлена.' } });
       });
     } else if (message.method === '_grigdesk/terminal/question' && message.id !== undefined
       && options.question) {

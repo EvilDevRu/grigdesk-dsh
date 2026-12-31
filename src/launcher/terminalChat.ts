@@ -13,6 +13,9 @@ import {
   accessChoices, chooseTarget, modeChoices, modeDetails, providerChoices, providerDetail, type ChatTarget,
 } from './chatProviders.ts';
 import { CREDENTIAL_NAMES } from './credentials.ts';
+import type { MediaTool } from './media/catalog.ts';
+import { runMedia } from './media/client.ts';
+import { mediaFormat, mib, readReference } from './media/files.ts';
 import type { MenuOption, SkillCatalog } from './tui/completion.ts';
 import type { Style } from './tui/palette.ts';
 import { elapsedLabel, type ToolBlock } from './tui/screen.ts';
@@ -45,6 +48,7 @@ const effortDetails = new Map([
   ['low', 'Для простых задач'],
   ['medium', 'Умеренная глубина рассуждения'],
   ['high', 'Для сложных задач'],
+  ['xhigh', 'Очень высокая глубина рассуждения'],
   ['max', 'Максимальная глубина рассуждения'],
 ]);
 
@@ -333,6 +337,7 @@ export async function runTerminalChat(
       if (active && id) {
         view.commands({
           glm: provider === 'glm',
+          vision: Boolean(model && profile.vision?.has(modelId(model))),
           provider: choices.map(({ value, name, saved }) => ({
             value, name, current: value === provider,
             detail: safe(providerDetail(value, value === provider && model
@@ -438,6 +443,36 @@ export async function runTerminalChat(
           }
 
           view.jobs([...jobs.values()]);
+        },
+        media: async (params) => {
+          const current = turn;
+          const route = profile.media;
+
+          if (!route || !current || current.signal.aborted || !sessionId || params.sessionId !== sessionId) {
+            return { ok: false, error: 'Нет действующего хода с доступом к генерации.' };
+          }
+
+          return runMedia({
+            route, key: profile.credential, roots: [options.cwd, ...options.writableRoots ?? []],
+            folder: options.cwd, signal: AbortSignal.any([current.signal, stop.signal]),
+            confirm: (summary, signal) => {
+              const pending = approvalQueue.then(async () => {
+                if (current !== turn || signal.aborted) {
+                  return false;
+                }
+
+                const answer = await view.interact({
+                  kind: 'permission', options: [],
+                  title: 'Отправить данные и потратить квоту один раз?', detail: safe(summary),
+                }, signal);
+
+                return answer.selected[0] === 0 && current === turn && !signal.aborted;
+              });
+              approvalQueue = pending.catch(() => false);
+
+              return pending;
+            },
+          }, params.name as MediaTool, record(params.args));
         },
         question: (params) => {
           const current = turn;
@@ -827,8 +862,27 @@ export async function runTerminalChat(
                 let completed = false;
 
                 try {
+                  const parts: Record<string, string>[] = [];
+
+                  if (provider === 'qwen' && command === '/image') {
+                    const chosen = configChoice(config, 'model').current;
+                    const [file, ...question] = value.slice(6).trim().split(/\s+::\s+/u);
+
+                    if (!file || !chosen || !profile.vision?.has(modelId(chosen))) {
+                      throw new Error('Нужны модель Qwen со зрением и /image путь [:: вопрос].');
+                    }
+
+                    const bytes = await readReference(file, [options.cwd, ...options.writableRoots ?? []],
+                      10 * mib, turn.signal);
+                    const mimeType = 'image/' + mediaFormat(bytes, false);
+
+                    parts.push({ type: 'image', data: bytes.toString('base64'), mimeType });
+                    prompt = question.join(' :: ') || 'Опиши изображение.';
+                  }
+
+                  parts.push({ type: 'text', text: prompt });
                   const result = await client.request('session/prompt', {
-                    sessionId, prompt: [{ type: 'text', text: prompt }],
+                    sessionId, prompt: parts,
                   }, 0);
 
                   completed = !turn.signal.aborted && result.stopReason === 'end_turn';

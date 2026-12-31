@@ -6286,6 +6286,10 @@
       "sha256": "6d549341ca5e89d530cb7ff67d7be59cf62c3ab15036e20897e1d760ab01a11e"
     },
     {
+      "path": "qwen-output-limit.patch",
+      "sha256": "7c4446ceb61de619b62708aa5f85b2e9f1f040da81f5393e41b894d08902e1c7"
+    },
+    {
       "path": "web-fetch-public-addresses.patch",
       "sha256": "5352298e0a28e8b7b508a400f6182581f123ef733ce6c7c24ce362791bb133c1"
     },

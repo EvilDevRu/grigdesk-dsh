@@ -6,6 +6,8 @@ import { parseArgs } from 'node:util';
 
 import { buildGlmRoute, GLM_ROUTE_KEY_ENV, selectGlmServiceKey } from '../../lib/glm/contract.ts';
 import { deepseekHome } from './credentials.ts';
+import { mediaDescriptor, mediaRoute, toolNames, type MediaRoute } from './media/catalog.ts';
+import { qwenChatId, qwenEntries, qwenModel } from './qwenCatalog.ts';
 import { workerEnvironment } from './worker.ts';
 
 export type ChatProvider = 'deepseek' | 'glm' | 'qwen';
@@ -32,6 +34,8 @@ export interface ChatProfile {
   args: string[];
   env: NodeJS.ProcessEnv;
   credential: string;
+  media?: MediaRoute;
+  vision?: Set<string>;
   cleanup(): Promise<void>;
 }
 
@@ -45,6 +49,8 @@ export const chatHelp = `DeepSeek Harness · терминальный чат
 Подключения: DEEPSEEK_API_KEY, ZAI_API_KEY / ZAI_CODING_API_KEY, QWEN_API_KEY.
 Qwen: QWEN_BASE_URL задаёт свой адрес, QWEN_MODELS — список моделей через запятую.
 При запуске проверяется стабильный выпуск. --no-update-check отключает проверку.
+Qwen: /image путь [:: вопрос] отправляет локальную картинку модели со зрением.
+Для генерации попросите Qwen или GLM API создать изображение или видео. Расход подтверждается отдельно.
 GLM: --mode ask запрашивает разрешение на каждую правку и команду.
 Нажмите / для меню команд. ↑↓ выбор, Enter или клик применить, Tab дополнить, Esc закрыть.
 /provider или /executor — сменить исполнителя. Модель и уровень запоминаются для каждого отдельно.
@@ -193,6 +199,12 @@ function qwenEndpoint(options: ChatOptions): URL {
   return new URL(qwenStudio);
 }
 
+function officialQwen(base: URL): boolean {
+  return [...grigdeskQwenUrls].some(([service, address]) =>
+    (service.startsWith('qwencloud-') || service.startsWith('dashscope-'))
+    && base.href.replace(/\/+$/u, '') === address);
+}
+
 /**
  * Флаг -m задаёт стартовую модель, сохраняя для /model весь каталог сервиса.
  * При отсутствии /models остаётся явный или последний ID. Ключ передаётся
@@ -200,8 +212,10 @@ function qwenEndpoint(options: ChatOptions): URL {
  */
 async function qwenModels(
   base: URL, key: string, model: string | undefined, signal: AbortSignal, lastModel?: string,
-): Promise<string[]> {
-  const valid = (value: unknown): value is string => typeof value === 'string' && /^[\w.\-:/]+$/u.test(value);
+) {
+  const valid = qwenChatId;
+  const official = officialQwen(base);
+  const describe = (id: string) => qwenModel(id, official);
   const manual = process.env.QWEN_MODELS?.split(',').map((entry) => entry.trim()).filter(Boolean);
 
   if (manual?.length) {
@@ -209,7 +223,7 @@ async function qwenModels(
       throw new Error('QWEN_MODELS содержит недопустимое имя модели.');
     }
 
-    return [...new Set(manual)];
+    return [...new Set(manual)].map(describe);
   }
 
   if (model !== undefined && !valid(model)) {
@@ -230,15 +244,16 @@ async function qwenModels(
 
     if (response.ok) {
       const body: unknown = await response.json();
-      const family = /^(?:qwen|qwq|qvq)(?:[\d./-]|$)/iu;
-      const nonChat = /(?:^|[._/-])(?:asr|tts|embedding|rerank(?:er)?|image|video|speech)(?:[._/-]|$)/iu;
-      const models = body && typeof body === 'object' && 'data' in body && Array.isArray(body.data)
-        ? body.data.flatMap((entry: unknown) => (entry && typeof entry === 'object' && 'id' in entry
-          && valid(entry.id) && family.test(entry.id) && !nonChat.test(entry.id)
-          ? [entry.id] : [])) : [];
+      const entries = qwenEntries(body);
 
-      if (models.length) {
-        return [...new Set(model ? [...models, model] : models)];
+      if (entries.size) {
+        const ids = new Set(entries.keys());
+
+        if (model) {
+          ids.add(model);
+        }
+
+        return [...ids].map((id) => qwenModel(id, official, entries.get(id)));
       }
     } else {
       await response.body?.cancel();
@@ -253,7 +268,7 @@ async function qwenModels(
 
   const fallback = model ?? lastModel;
   if (valid(fallback)) {
-    return [fallback];
+    return [describe(fallback)];
   }
 
   throw new Error('Не получен каталог Qwen. Проверьте доступ или задайте QWEN_MODELS либо --model.');
@@ -389,6 +404,8 @@ export async function createChatProfile(
   env.GRIGDESK_DSH_TERMINAL_CHAT = provider === 'glm' ? '1' : provider;
   let route: string = provider;
   let credential: string;
+  let media: MediaRoute | undefined;
+  let vision: Set<string> | undefined;
 
   if (provider === 'deepseek') {
     credential = process.env.DEEPSEEK_API_KEY ?? '';
@@ -414,6 +431,9 @@ export async function createChatProfile(
       }
 
       env[GLM_ROUTE_KEY_ENV] = credential;
+      if (mode !== 'read-only' && !process.env.GRIGDESK_DSH_GLM_LOOPBACK_URL) {
+        media = mediaRoute(provider, access);
+      }
 
       if (mode === 'ask') {
         env.GRIGDESK_DSH_TERMINAL_ASK = '1';
@@ -444,18 +464,25 @@ export async function createChatProfile(
 
       const base = qwenEndpoint(options);
       const models = await qwenModels(base, credential, options.model, signal, lastModel);
+      vision = new Set(models.filter((entry) => entry.input?.includes('image')).map(({ id }) => id));
+      if (mode !== 'read-only') {
+        media = mediaRoute(provider, base.href);
+      }
+      if (officialQwen(base)) {
+        env.GRIGDESK_DSH_QWEN_OFFICIAL = '1';
+      }
       env.QWEN_API_KEY = credential;
       id = 'qwen';
       route = `qwen-${createHash('sha256').update(base.href).digest('hex').slice(0, 16)}`;
-      model = models[0]!;
-      // Штатный резерв сжатия 65536 больше всего окна Qwen. При смене модели
-      // после первого сообщения Harness проверяет остаток ещё до отправки запроса.
-      // Из 32768 оставляем 8192 под ответ и 4096 под сжатие, остальное под сообщения.
-      patches.push({ id: 'compaction-basic', config: { headroomTokens: 4096 } });
+      model = models[0]!.id;
+      // Резерв сжатия не должен занимать целиком малое окно неизвестной модели.
+      const headroomTokens = Math.max(1, Math.min(4096, ...models.map((entry) =>
+        Math.floor(entry.contextWindow / 8))));
+      patches.push({ id: 'compaction-basic', config: { headroomTokens } });
       config = {
         api: 'openai-completions', baseURL: base.href.replace(/\/+$/u, ''), apiKeyEnv: 'QWEN_API_KEY',
         displayName: 'Qwen',
-        models: models.map((modelId) => ({ id: modelId, contextWindow: 32768, maxTokens: 8192 })),
+        models,
       };
     }
 
@@ -467,6 +494,12 @@ export async function createChatProfile(
       { insert: [{
         id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers: { [id]: config } },
       }] });
+  }
+
+  if (media) {
+    env.GRIGDESK_DSH_TERMINAL_MEDIA = JSON.stringify(
+      toolNames.map((name) => mediaDescriptor(media!, name)).filter(Boolean),
+    );
   }
 
   // Данные терминального чата живут в своём каталоге пользователя, как у Claude Code
@@ -500,7 +533,7 @@ export async function createChatProfile(
   return {
     args: ['--profile', 'acp', '--patch', overlay],
     env,
-    credential,
+    credential, media, vision,
     cleanup: () => rm(launch, { recursive: true, force: true }),
   };
 }
