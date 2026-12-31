@@ -29,7 +29,7 @@ const lib = [
 const scripts = [
   'binaryInputs.mts', 'buildBinary.mts', 'buildPayload.mts', 'buildSteps.mts',
   'packagePayload.mts', 'prepareRuntimeDeps.mts', 'buildAndroid.mts', 'androidGeneration.mts',
-  'prepareAndroidNode.sh',
+  'prepareAndroidNode.sh', 'windowsProcessAsset.mts',
 ];
 
 /**
@@ -64,6 +64,7 @@ export async function binaryPackageInputs(): Promise<Record<string, string>> {
     ...await sourceFiles('src'),
     'package.json',
     'package-lock.json',
+    'build/windows/process_identity.go',
     'build/android/node-sea.patch',
     'build/android/publishJournal.mjs',
     ...SEA_TARGETS.map((target) => componentNodeRuntimeManifest('', target).split(path.sep).join('/')),

@@ -36,9 +36,22 @@ export function resolveExtractionCache(explicit: string | undefined, input: Data
 const cache = createPayloadCache(codec, codec.invalidPayload, invalidCache);
 
 /**
+ * В Windows холодная распаковка и даже обход уже готового дерева могут длиться
+ * дольше обычных 15 секунд. Чат ждёт проверку каталога под тем же lock, сохраняя
+ * минутный запас на свой запуск в пределах 240 секунд, отведённых хостом.
+ */
+export function extractionLockOptions(platform: NodeJS.Platform, options?: ExtractionOptions['lockOptions']) {
+  return platform === 'win32' ? { waitMs: 180_000, pollMs: 250, ...options } : options;
+}
+
+/**
  * Прежний DeepSeek контракт требует согласованный marker и не восстанавливает его.
  * Файлы и полный verifier теперь общие с сервером, политика repair остаётся отдельной.
  */
 export function materializePayload(options: ExtractionOptions): Promise<string> {
-  return cache.materializePayload({ ...options, repairMarker: false });
+  return cache.materializePayload({
+    ...options,
+    lockOptions: extractionLockOptions(process.platform, options.lockOptions),
+    repairMarker: false,
+  });
 }

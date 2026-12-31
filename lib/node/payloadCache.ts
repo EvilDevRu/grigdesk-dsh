@@ -104,10 +104,27 @@ export function createPayloadCache(
   }
 
   /**
+   * Индекс задаёт относительную цель внутри пакета. В абсолютную junction
+   * превращаем только канонический путь без смены тома и выхода из пакета.
+   */
+  function windowsJunctionTarget(root: string, entry: PayloadEntry & { type: 'link' }): string {
+    const parent = path.dirname(path.join(root, entry.path));
+    const target = path.resolve(parent, entry.target);
+    const relative = path.relative(root, target);
+
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+      || portableLinkTarget(path.relative(parent, target)) !== entry.target) {
+      invalidPayload();
+    }
+
+    return target;
+  }
+
+  /**
    * Приватный staging получает файлы раньше ссылок, поэтому ZIP не пишет сквозь link.
    * Каталоги сначала доступны владельцу для записи, затем получают исходные modes.
    */
-  async function extractInto(directory: string, options: ExtractionOptions): Promise<void> {
+  async function extractInto(directory: string, options: ExtractionOptions, target: string): Promise<void> {
     const directories = options.payload.entries.filter((entry) => entry.type === 'dir')
       .sort((left, right) => left.path.split('/').length - right.path.split('/').length);
 
@@ -125,7 +142,18 @@ export function createPayloadCache(
 
     for (const entry of options.payload.entries) {
       if (entry.type === 'link') {
-        await fsp.symlink(entry.target, path.join(directory, entry.path), kinds?.get(entry.path));
+        const file = path.join(directory, entry.path);
+        const kind = kinds?.get(entry.path);
+
+        // Для каталогов Windows junction не требует права создания symlink.
+        // Абсолютная цель привязана к опубликованному имени, а не к staging.
+        if (kind === 'dir') {
+          const linked = windowsJunctionTarget(target, entry);
+
+          await fsp.symlink(linked, file, 'junction');
+        } else {
+          await fsp.symlink(entry.target, file, kind);
+        }
       }
     }
 
@@ -153,7 +181,12 @@ export function createPayloadCache(
    * Полный состав обходится без следования ссылкам, каждый путь получает bigint lstat.
    * Проверка target/containment ссылок нужна полному пути; быстрый сверяет их inode/ctime.
    */
-  function inspectTree(directory: string, payload: PayloadDescriptor, links: boolean): ReadySnapshot {
+  function inspectTree(
+    directory: string,
+    payload: PayloadDescriptor,
+    links: boolean,
+    published = directory,
+  ): ReadySnapshot {
     const root = fs.lstatSync(directory, { bigint: true });
 
     if (!root.isDirectory() || (!windows && (root.mode & 0o077n) !== 0n)
@@ -198,11 +231,30 @@ export function createPayloadCache(
         if (entry.type === 'dir' && stat.isDirectory()) {
           visit(item);
         } else if (entry.type === 'link' && stat.isSymbolicLink()) {
-          if (links) {
-            const resolved = path.relative(directory, fs.realpathSync(file));
+          if (links || windows) {
+            const raw = fs.readlinkSync(file);
+            const junction = windows && path.isAbsolute(raw);
+            let check = file;
 
-            if (portableLinkTarget(fs.readlinkSync(file)) !== entry.target || resolved === '..'
-              || resolved.startsWith(`..${path.sep}`) || path.isAbsolute(resolved)) {
+            if (junction) {
+              const name = path.posix.join(path.posix.dirname(entry.path), entry.target);
+
+              if (raw !== windowsJunctionTarget(published, entry) || expected.get(name)?.entry.type !== 'dir') {
+                invalidPayload();
+              }
+
+              // До rename конечного каталога ещё нет. Сверяем будущий путь
+              // и его фактическую цель в staging, после rename — саму junction.
+              if (published !== directory) {
+                check = path.join(directory, name);
+              }
+            } else if (portableLinkTarget(raw) !== entry.target) {
+              invalidPayload();
+            }
+
+            const resolved = path.relative(directory, fs.realpathSync(check));
+
+            if (resolved === '..' || resolved.startsWith(`..${path.sep}`) || path.isAbsolute(resolved)) {
               invalidPayload();
             }
           }
@@ -238,8 +290,12 @@ export function createPayloadCache(
    * Полный путь проверяет hashes, targets и modes независимо от marker snapshots.
    * Повторный lstat после чтения не позволяет записать snapshot изменившегося при hash файла.
    */
-  async function fullSnapshot(directory: string, options: ExtractionOptions): Promise<ReadySnapshot> {
-    const snapshot = inspectTree(directory, options.payload, true);
+  async function fullSnapshot(
+    directory: string,
+    options: ExtractionOptions,
+    published = directory,
+  ): Promise<ReadySnapshot> {
+    const snapshot = inspectTree(directory, options.payload, true, published);
     const files = options.payload.entries.filter((entry) => entry.type === 'file');
     const hash = options.fileSystem?.hashFile ?? sha256File;
 
@@ -251,7 +307,7 @@ export function createPayloadCache(
       }));
     }
 
-    if (!sameSnapshot(snapshot, inspectTree(directory, options.payload, true))) {
+    if (!sameSnapshot(snapshot, inspectTree(directory, options.payload, true, published))) {
       invalidPayload();
     }
 
@@ -429,15 +485,20 @@ export function createPayloadCache(
       const staging = await fsp.mkdtemp(path.join(packages, `.${options.packageId}.staging-`));
 
       try {
-        await extractInto(staging, { ...options, payload });
+        await extractInto(staging, { ...options, payload }, target);
         await fsp.writeFile(path.join(staging, '.ready.json'), '', { flag: 'wx', mode: 0o600 });
 
         const selected = { ...options, payload };
-        const snapshot = await fullSnapshot(staging, selected);
+        const snapshot = await fullSnapshot(staging, selected, target);
 
         await writeReady(staging, selected, snapshot);
         await fsp.rename(staging, target);
         snapshot.root = fingerprint(await fsp.lstat(target, { bigint: true }));
+
+        if (windows && !sameSnapshot(snapshot, inspectTree(target, payload, true))) {
+          invalidPayload();
+        }
+
         await writeReady(target, selected, snapshot);
 
         await options.afterReady?.(target);

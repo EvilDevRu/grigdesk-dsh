@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+
+import { transform } from 'esbuild';
 
 import { runLauncherWorker } from '../src/launcher/worker.ts';
 
@@ -159,3 +163,54 @@ test('без IPC и при нештатном коде host не подтвер�
     assert.deepEqual(fixture.exits, [code]);
   }
 });
+
+for (const profile of ['acp', 'web']) {
+  test(`Windows завершает ${profile} по EOF через обработчик host`, { timeout: 10000 }, async (t) => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'worker-eof-'));
+    const bootstrap = path.join(directory, 'worker-bootstrap.mjs');
+    const entry = path.join(directory, 'fixture.mjs');
+    const source = await readFile(new URL('../src/launcher/workerBootstrap.ts', import.meta.url), 'utf8');
+    const { code } = await transform(source, {
+      format: 'esm',
+      loader: 'ts',
+      define: { 'process.platform': '"win32"' },
+    });
+
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    await writeFile(bootstrap, code);
+    // В отличие от Linux, Windows убивает процесс даже при kill('SIGTERM').
+    // Код 130 возможен только через обработчик и подтверждение после dispose.
+    await writeFile(entry, `
+process.kill = () => process.exit(75);
+process.once('SIGTERM', () => {
+  setImmediate(() => process.send('disposed', () => process.exit(130)));
+});
+if (process.argv.includes('acp')) {
+  process.stdin.resume();
+}
+process.send(process.env.GRIGDESK_DSH_STOP_ON_EOF || 'ready');
+`);
+
+    const child = fork(bootstrap, [entry, '--profile', profile], {
+      env: { ...process.env, GRIGDESK_DSH_STOP_ON_EOF: '1' },
+      silent: true,
+      execArgv: [],
+    });
+
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+    });
+
+    const exit = once(child, 'close');
+
+    assert.equal((await once(child, 'message'))[0], 'ready');
+
+    const disposed = once(child, 'message');
+
+    child.stdin!.end();
+    assert.equal((await disposed)[0], 'disposed');
+    assert.deepEqual(await exit, [130, null]);
+  });
+}

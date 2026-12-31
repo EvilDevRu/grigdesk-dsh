@@ -8,7 +8,9 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { packagePayload } from '../scripts/packagePayload.mts';
-import { materializePayload, resolveExtractionCache } from '../src/launcher/extract.ts';
+import {
+  extractionLockOptions, materializePayload, resolveExtractionCache,
+} from '../src/launcher/extract.ts';
 import { packageIdFor } from '../src/runtime/metadata.ts';
 import { deepSeekPayloadFixture } from './helpers/deepseekPayload.mts';
 import type { PayloadEntry } from '../src/runtime/payloadIndex.ts';
@@ -448,6 +450,17 @@ test('SIGKILL владельца staging позволяет следующему
 
   assert.equal(await fs.readFile(path.join(directory, 'node'), 'utf8'), 'ordinary-node-bytes');
   assert.deepEqual(await fs.readdir(path.join(input.cacheDir, 'packages')), [input.packageId]);
+});
+
+test('Windows ждёт параллельную подготовку поставки, сохраняя явный лимит и отмену', () => {
+  const signal = new AbortController().signal;
+
+  assert.deepEqual(extractionLockOptions('win32'), { waitMs: 180_000, pollMs: 250 });
+  assert.deepEqual(extractionLockOptions('win32', { waitMs: 5, signal }), {
+    waitMs: 5, pollMs: 250, signal,
+  });
+  assert.equal(extractionLockOptions('linux'), undefined);
+  assert.deepEqual(extractionLockOptions('darwin', { signal }), { signal });
 });
 
 test('живой lock не удаляется по таймауту ожидания', async (t) => {

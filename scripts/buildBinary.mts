@@ -14,6 +14,7 @@ import { stageDarwinProcessAssets } from '../lib/node/processIdentity.ts';
 import { downloadFile, injectSea } from '../lib/node/seaBuild.ts';
 import { executableName } from '../lib/runtime/executable.ts';
 
+import { stageWindowsProcessAssets } from './windowsProcessAsset.mts';
 import { prepareBinaryPayload } from './buildPayload.mts';
 import { executeBinaryBuild, parseBuildArgs, type BinaryBuildOptions } from './buildSteps.mts';
 
@@ -92,7 +93,8 @@ export async function buildDeepSeekBinary(options: BinaryBuildOptions) {
         run: (file, args, options) => run(file, args, { ...options, maxBuffer: 4 * 1024 * 1024 }),
       });
     },
-    assets: target === 'darwin-arm64' ? (work) => stageDarwinProcessAssets(work) : undefined,
+    assets: target.startsWith('win32-') ? (work) => stageWindowsProcessAssets(work, target)
+      : target === 'darwin-arm64' ? (work) => stageDarwinProcessAssets(work) : undefined,
     smoke: async (binary, expected, work) => {
       const result = await run(binary, ['--runtime-info', '--json'], { env: smokeEnvironment(), timeout: 30000 });
       const info = decodeDeepSeekRuntimeInfo(JSON.parse(result.stdout));

@@ -127,6 +127,18 @@ function inventoryEntry(name: string, stat: fs.BigIntStats, link?: string): Inve
 }
 
 /**
+ * Проверенный junction в Windows хранит абсолютный путь к каталогу.
+ * Само поколение переносимо: его опись учитывает относительное назначение.
+ */
+function artifactLink(file: string, target: string): string {
+  if (process.platform === 'win32' && path.isAbsolute(target)) {
+    return portableLinkTarget(path.relative(path.dirname(file), target));
+  }
+
+  return portableLinkTarget(target);
+}
+
+/**
  * Сигнатура охватывает весь payload, а не только launcher.
  * Ссылка дополнительно проверяется по каноническому назначению до использования cache.
  */
@@ -137,7 +149,7 @@ function inventory(root: string, relative = ''): InventoryEntry[] {
     const name = relative ? `${relative}/${entry}` : entry;
     const file = path.join(root, name);
     const stat = fs.lstatSync(file, { bigint: true });
-    const link = stat.isSymbolicLink() ? portableLinkTarget(fs.readlinkSync(file)) : undefined;
+    const link = stat.isSymbolicLink() ? artifactLink(file, fs.readlinkSync(file)) : undefined;
     const item = inventoryEntry(name, stat, link);
 
     if (link !== undefined) {
@@ -169,7 +181,7 @@ async function inventoryAsync(root: string, relative = ''): Promise<InventoryEnt
     const name = relative ? `${relative}/${entry}` : entry;
     const file = path.join(root, name);
     const stat = stats[index]!;
-    const link = stat.isSymbolicLink() ? portableLinkTarget(await fsp.readlink(file)) : undefined;
+    const link = stat.isSymbolicLink() ? artifactLink(file, await fsp.readlink(file)) : undefined;
     const item = inventoryEntry(name, stat, link);
 
     if (link !== undefined) {

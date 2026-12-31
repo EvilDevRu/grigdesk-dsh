@@ -206,6 +206,11 @@ Stable releases require GLM admission for the bundled runtime. Each release incl
 Pushes to `main` and pull requests run type and import checks. Pushing a `v*` tag
 runs the full tests and builds the release binaries for Linux, macOS, and Windows.
 The Apple Silicon binary is built and verified on a native macOS 26 runner.
+Windows builds require Go to compile a small process identity helper. The binary
+includes this helper and uses Win32 to check the cache lock owner before extraction.
+The installed program needs neither Go nor PowerShell for this check.
+On Windows a chat can wait up to three minutes for a concurrent model scan to
+finish checking the same cached package.
 GitHub Release waits for both the tests and the desktop builds to pass.
 The same workflow run builds the [Android bundles](#android-bundles).
 
