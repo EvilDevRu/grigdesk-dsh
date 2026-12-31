@@ -5,11 +5,11 @@
   "admission": [
     {
       "mode": "api",
-      "compatibility": "1f4e8b501dcc7d24d0a1177bef2dcbf4c17b86323f0eb948e720d27f5f1f6e2b"
+      "compatibility": "010e0d6500e6ec826f218ced9380a1746b2362646203fdfb20f33df64bd568d7"
     },
     {
       "mode": "coding-plan",
-      "compatibility": "78ea227717fb633a737c6dae313a61df9ed41afe8c400c1446f61e97e6bfdc0d"
+      "compatibility": "55f388a401650bc707fbfb3728338e30b78f8c18da864f080fd2da273e034e32"
     }
   ]
 }
