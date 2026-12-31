@@ -1,6 +1,7 @@
 import fs, { constants, type BigIntStats } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { sha256File } from './hash.ts';
 import { acquireDirectoryLock, type DirectoryLockOptions } from './directoryLock.ts';
@@ -20,6 +21,47 @@ export interface ExtractionOptions {
   repairMarker?: boolean;
   afterReady?(directory: string): Promise<void>;
   lockOptions?: DirectoryLockOptions;
+}
+
+/**
+ * В Windows открытый файл в уже проверенном дереве может временно препятствовать
+ * переименованию каталога. Ждём под тем же package lock, без копирования и замены
+ * появившейся цели. После успешного rename вызывающий снова проверит всё дерево.
+ */
+export async function publishPayloadDirectory(
+  staging: string,
+  target: string,
+  platform: NodeJS.Platform = process.platform,
+  rename = fsp.rename,
+  wait: (ms: number) => Promise<void> = delay,
+) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(staging, target);
+
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+
+      if (platform !== 'win32' || attempt >= 10 || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) {
+        throw error;
+      }
+
+      await wait(Math.min(100 * 2 ** attempt, 1000));
+
+      try {
+        await fsp.lstat(target);
+      } catch (check) {
+        if ((check as NodeJS.ErrnoException).code === 'ENOENT') {
+          continue;
+        }
+
+        throw check;
+      }
+
+      throw error;
+    }
+  }
 }
 
 /**
@@ -492,7 +534,7 @@ export function createPayloadCache(
         const snapshot = await fullSnapshot(staging, selected, target);
 
         await writeReady(staging, selected, snapshot);
-        await fsp.rename(staging, target);
+        await publishPayloadDirectory(staging, target);
         snapshot.root = fingerprint(await fsp.lstat(target, { bigint: true }));
 
         if (windows && !sameSnapshot(snapshot, inspectTree(target, payload, true))) {
@@ -505,7 +547,7 @@ export function createPayloadCache(
 
         return target;
       } finally {
-        await fsp.rm(staging, { recursive: true, force: true });
+        await fsp.rm(staging, { recursive: true, force: true, maxRetries: windows ? 3 : 0 });
       }
     } finally {
       await lock.release();

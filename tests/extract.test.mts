@@ -15,6 +15,7 @@ import { packageIdFor } from '../src/runtime/metadata.ts';
 import { deepSeekPayloadFixture } from './helpers/deepseekPayload.mts';
 import type { PayloadEntry } from '../src/runtime/payloadIndex.ts';
 import { acquireDirectoryLock, processOwnerState } from '../lib/node/directoryLock.ts';
+import { publishPayloadDirectory } from '../lib/node/payloadCache.ts';
 import { sha256File } from '../lib/node/hash.ts';
 
 /**
@@ -70,6 +71,71 @@ test('холодный кэш публикует целую поставку, п
 
     assert.deepEqual(marker.entries[index], fields.map((field) => stat[field].toString()));
   }
+});
+
+test('Windows повторяет только временно занятый rename и сохраняет единое дерево', async (t) => {
+  const { root } = await fixture(t);
+  const target = path.join(root, 'published');
+  const source = path.join(root, 'staging');
+  const pauses: number[] = [];
+  const failures = ['EPERM', 'EBUSY', 'EACCES'];
+
+  await fs.mkdir(source);
+  await fs.writeFile(path.join(source, 'marker'), 'checked');
+
+  const before = await fs.lstat(source);
+
+  await publishPayloadDirectory(source, target, 'win32', async (from, to) => {
+    const code = failures.shift();
+
+    if (code) {
+      throw Object.assign(new Error(code), { code });
+    }
+
+    await fs.rename(from, to);
+  }, async (ms) => {
+    pauses.push(ms);
+  });
+
+  assert.deepEqual(pauses, [100, 200, 400]);
+  assert.equal((await fs.lstat(target)).ino, before.ino);
+  assert.equal(await fs.readFile(path.join(target, 'marker'), 'utf8'), 'checked');
+});
+
+test('Windows ограничивает повторы и не заменяет появившуюся цель', async (t) => {
+  const { root } = await fixture(t);
+  const target = path.join(root, 'published');
+  const source = path.join(root, 'staging');
+  const failures: [NodeJS.Platform, string, number][] = [
+    ['win32', 'EPERM', 10],
+    ['win32', 'EIO', 0],
+    ['linux', 'EPERM', 0],
+    ['darwin', 'EBUSY', 0],
+  ];
+
+  await fs.mkdir(source);
+  for (const [platform, code, limit] of failures) {
+    let count = 0;
+
+    await assert.rejects(publishPayloadDirectory(source, target, platform, async () => {
+      throw Object.assign(new Error(code), { code });
+    }, async () => {
+      count++;
+    }), { code });
+    assert.equal(count, limit);
+  }
+
+  let attempts = 0;
+
+  await assert.rejects(publishPayloadDirectory(source, target, 'win32', async () => {
+    attempts++;
+    throw Object.assign(new Error('занято'), { code: 'EPERM' });
+  }, async () => {
+    await fs.mkdir(target);
+  }), { code: 'EPERM' });
+  assert.equal(attempts, 1);
+  assert.ok((await fs.stat(source)).isDirectory());
+  assert.ok((await fs.stat(target)).isDirectory());
 });
 
 const hostilePaths = [

@@ -233,7 +233,8 @@ Windows builds require Go to compile a small process identity helper. The binary
 includes this helper and uses Win32 to check the cache lock owner before extraction.
 The installed program needs neither Go nor PowerShell for this check.
 On Windows a chat can wait up to three minutes for a concurrent model scan to
-finish checking the same cached package.
+finish checking the same cached package. If Windows temporarily blocks the last
+directory rename, DSH retries it for up to 7.5 seconds while holding the cache lock.
 GitHub Release waits for both the tests and the desktop builds to pass.
 The same workflow run builds the [Android bundles](#android-bundles).
 
